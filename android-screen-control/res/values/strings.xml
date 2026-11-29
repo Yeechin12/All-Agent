@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">ScreenControl</string>
-    <string name="accessibility_description">用于执行点击、滑动和截屏，完成自动化操作。</string>
-</resources>
