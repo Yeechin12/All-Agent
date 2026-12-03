@@ -1,0 +1,760 @@
+/**
+ * OpenClaw system prompt renderer.
+ *
+ * Assembles runtime, workspace, tooling, memory, delegation, channel, and cache-boundary prompt sections.
+ */
+import {
+  normalizePromptCapabilityIds,
+  SYSTEM_PROMPT_CACHE_BOUNDARY,
+  SYSTEM_PROMPT_RELOCATABLE_BOUNDARY,
+  SYSTEM_PROMPT_RELOCATABLE_BOUNDARY_END,
+} from "@openclaw/ai/internal/shared";
+import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import {
+  normalizeStringEntries,
+  normalizeStringEntriesLower,
+  normalizeUniqueStringEntries,
+} from "@openclaw/normalization-core/string-normalization";
+import type { SourceReplyDeliveryMode } from "../auto-reply/get-reply-options.types.js";
+import type { ReasoningLevel } from "../auto-reply/thinking.js";
+import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
+import { normalizeChatType } from "../channels/chat-type.js";
+import { CHANNEL_IDS } from "../channels/ids.js";
+import type { SubagentDelegationMode } from "../config/types.agent-defaults.js";
+import type { MemoryCitationsMode } from "../config/types.memory.js";
+import { pruneMapToMaxSize } from "../infra/map-size.js";
+import { isOpenClawMainPromptSurface } from "../plugins/agent-prompt-surface-kind.js";
+import {
+  buildMemoryPromptSection,
+  type PreparedMemoryPromptSection,
+} from "../plugins/memory-state.js";
+import type { AgentPromptSurfaceKind } from "../plugins/types.js";
+import { listDeliverableMessageChannels } from "../utils/message-channel.js";
+import type { BootstrapMode } from "./bootstrap-mode.js";
+import { buildBootstrapSystemPromptSection } from "./bootstrap-prompt.js";
+import { buildSubagentPromptGuidance } from "./delegation-guidance.js";
+import type { EmbeddedContextFile } from "./embedded-agent-helpers/context-file.js";
+import type {
+  EmbeddedFullAccessBlockedReason,
+  EmbeddedSandboxInfo,
+} from "./embedded-agent-runner/types.js";
+import { filterProjectScopedCuratedContextFiles } from "./project-memory-bootstrap.js";
+import { buildPromisedWorkPromptSection } from "./promised-work-prompt.js";
+import { sanitizeForPromptLiteral } from "./sanitize-for-prompt.js";
+import {
+  buildProjectContextSection,
+  isBootstrapContextFile,
+  prepareContextFilesForPrompt,
+} from "./system-prompt-context-files.js";
+import type {
+  ProviderSystemPromptContribution,
+  ProviderSystemPromptSectionId,
+} from "./system-prompt-contribution.js";
+import {
+  buildExecApprovalPromptGuidance,
+  buildOpenClawControlSection,
+} from "./system-prompt-control.js";
+import { buildDocumentationSection } from "./system-prompt-documentation.js";
+import {
+  SYSTEM_PROMPT_SECTIONS,
+  type SystemPromptSectionId,
+  type SystemPromptSectionRegion,
+} from "./system-prompt-manifest.js";
+import {
+  buildAssistantOutputDirectivesSection,
+  buildMessagingSection,
+  resolveSilentReplyPromptMode,
+} from "./system-prompt-messaging.js";
+import { buildModelIdentityPromptLine } from "./system-prompt-model-identity.js";
+import { buildOwnerIdentityLine, type OwnerIdDisplay } from "./system-prompt-owner.js";
+import {
+  buildCareSection,
+  buildExecutionBiasSection,
+  buildMediaGenerationToolLines,
+  buildRuntimeContextSection,
+  buildToolCallStyleSection,
+  normalizeProviderPromptBlock,
+} from "./system-prompt-policy-sections.js";
+import { blindRuntime, blindWorkspace, buildRuntimeLine } from "./system-prompt-runtime.js";
+import { buildSkillsSection } from "./system-prompt-skills.js";
+import {
+  buildSystemPromptToolLines,
+  buildSystemPromptToolingSection,
+  type McpServerInstruction,
+} from "./system-prompt-tool-list.js";
+import type {
+  PromptMode,
+  SilentReplyPromptMode,
+  SystemPromptRuntimeInfo,
+} from "./system-prompt.types.js";
+import { listToolPromptGuidance } from "./tool-prompt-guidance.js";
+import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
+import { buildUiPresentationPrompt } from "./ui-presentation-prompt.js";
+import { buildProactiveSubagentOrchestrationSection } from "./ultra-orchestration.js";
+import {
+  buildWatchedSessionsPromptLines,
+  type PreparedWatchedSessionsPrompt,
+} from "./watched-sessions-prompt.js";
+
+type PromptLine = string | false | undefined | PromptLine[];
+
+function joinPromptLines(lines: readonly PromptLine[]): string {
+  return lines
+    .map((line) => (Array.isArray(line) ? joinPromptLines(line) : line))
+    .filter(Boolean)
+    .join("\n");
+}
+
+const SYSTEM_PROMPT_STABLE_PREFIX_CACHE_LIMIT = 64;
+
+const stablePromptPrefixCache = new Map<string, string>();
+
+function cacheStablePromptPrefix(key: string, build: () => string): string {
+  const cached = stablePromptPrefixCache.get(key);
+  if (cached !== undefined) {
+    stablePromptPrefixCache.delete(key);
+    stablePromptPrefixCache.set(key, cached);
+    return cached;
+  }
+
+  const value = build();
+  stablePromptPrefixCache.set(key, value);
+  pruneMapToMaxSize(stablePromptPrefixCache, SYSTEM_PROMPT_STABLE_PREFIX_CACHE_LIMIT);
+  return value;
+}
+
+function buildMessageChannelOptions(runtimeChannel?: string): string | undefined {
+  const externalChannels = normalizePromptCapabilityIds(listDeliverableMessageChannels()).filter(
+    (channelId) => !CHANNEL_IDS.includes(channelId),
+  );
+  const deliverableChannels: readonly string[] = [...CHANNEL_IDS, ...externalChannels];
+  if (deliverableChannels.length <= 1) {
+    return undefined;
+  }
+  if (runtimeChannel && deliverableChannels.includes(runtimeChannel)) {
+    return undefined;
+  }
+  return deliverableChannels.join("|");
+}
+
+function formatFullAccessBlockedReason(reason?: EmbeddedFullAccessBlockedReason): string {
+  if (reason === "host-policy") {
+    return "host policy";
+  }
+  if (reason === "channel") {
+    return "channel constraints";
+  }
+  if (reason === "sandbox") {
+    return "sandbox constraints";
+  }
+  return "runtime constraints";
+}
+
+export type AgentSystemPromptParams = {
+  workspaceDir: string;
+  runtimeCwd?: string;
+  reasoningLevel?: ReasoningLevel;
+  /** Config-derived availability of the owner /restart and /update commands. */
+  restartCommandsEnabled?: boolean;
+  /** Stable configured-agent collision with the managed setup identity. */
+  openClawSetupIssue?: string;
+  /** Session/config-derived availability of /reasoning and /status guidance. */
+  reasoningCommandsEnabled?: boolean;
+  extraSystemPrompt?: string;
+  ownerNumbers?: string[];
+  ownerDisplay?: OwnerIdDisplay;
+  ownerDisplaySecret?: string;
+  reasoningTagHint?: boolean;
+  toolNames?: string[];
+  /** Callable tool names used for capability guidance without listing them as visible tools. */
+  capabilityToolNames?: string[];
+  /** Prepared absence of managed setup after native routing and tool policy. */
+  webSearchUnconfigured?: boolean;
+  modelAliasLines?: string[];
+  contextFiles?: EmbeddedContextFile[];
+  bootstrapMode?: BootstrapMode;
+  bootstrapCompleted?: boolean;
+  bootstrapTruncationNotice?: string;
+  skillsPrompt?: string;
+  /** Records the catalog selected by the renderer without changing prompt bytes. */
+  onRenderedSkillsPrompt?: (skillsPrompt: string) => void;
+  codeModeActive?: boolean;
+  docsPath?: string;
+  sourcePath?: string;
+  workspaceNotes?: string[];
+  ttsHint?: string;
+  /** Controls which hardcoded sections to include. Defaults to "full". */
+  promptMode?: PromptMode;
+  /** Controls generic silent-reply guidance for external message channels. */
+  silentReplyPromptMode?: SilentReplyPromptMode;
+  sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
+  requireExplicitMessageTarget?: boolean;
+  /** Prompt-only strength for delegating non-trivial work through sub-agents. */
+  subagentDelegationMode?: SubagentDelegationMode;
+  /** Run-scoped Ultra behavior below the cache boundary; independent from delegation preference. */
+  proactiveSubagentOrchestration?: boolean;
+  /** Whether ACP-specific routing guidance should be included. Defaults to true. */
+  acpEnabled?: boolean;
+  /** Prompt surface controls runtime-specific fallback fragments. Defaults to OpenClaw main. */
+  promptSurface?: AgentPromptSurfaceKind;
+  /** Registered runtime slash/native command names such as `codex`. */
+  nativeCommandNames?: string[];
+  /** Plugin-owned prompt guidance for registered native slash commands. */
+  nativeCommandGuidanceLines?: string[];
+  runtimeInfo?: SystemPromptRuntimeInfo;
+  messageToolHints?: string[];
+  toolSchemaDirectoryPrompt?: string;
+  /** Session tools are the worker-placed variants, whose `sessions_spawn` takes only `task`, `label`, `agentId`, `model` and `runTimeoutSeconds`. */
+  workerPlacement?: boolean;
+  /** Deferred directory tools can be invoked by name in the embedded harness. */
+  deferredToolsDirectlyCallable?: boolean;
+  /** Guidance published by the MCP servers backing this prompt's visible tools. */
+  mcpServerInstructions?: readonly McpServerInstruction[];
+  messageTool?: Parameters<typeof buildUiPresentationPrompt>[0]["messageTool"];
+  sandboxInfo?: EmbeddedSandboxInfo;
+  /** Whether read/write/edit/apply_patch are restricted to the workspace root. */
+  fsWorkspaceOnly?: boolean;
+  sessionProjectGuidance?: string;
+  /** Reaction guidance for the agent (for Telegram minimal/extensive modes). */
+  reactionGuidance?: {
+    level: "minimal" | "extensive";
+    channel: string;
+  };
+  includeMemorySection?: boolean;
+  memoryCitationsMode?: MemoryCitationsMode;
+  /** Immutable memory state prepared before synchronous prompt assembly. */
+  preparedMemoryPrompt?: PreparedMemoryPromptSection;
+  /** Watched same-agent group sessions prepared before synchronous prompt assembly. */
+  preparedWatchedSessions?: PreparedWatchedSessionsPrompt;
+  /** Per-turn repository facts rendered below the cache boundary, separate from recall instructions. */
+  projectMemoryBootstrap?: string[];
+  /** Prepared repository identities used to filter curated raw context fail-closed. */
+  activeProjectKeys?: readonly string[];
+  /** Current repository identity passed to memory prompt sections. */
+  projectKey?: string;
+  promptContribution?: ProviderSystemPromptContribution;
+};
+
+function prepareAgentSystemPrompt(params: AgentSystemPromptParams) {
+  const promptMode = params.promptMode ?? "full";
+  const runtimeInfo = params.runtimeInfo;
+  const modelIdentityLine = buildModelIdentityPromptLine(blindRuntime(runtimeInfo)?.model);
+  if (promptMode === "none") {
+    params.onRenderedSkillsPrompt?.("");
+    return ["You are a personal assistant running inside OpenClaw.", modelIdentityLine]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  const acpEnabled = params.acpEnabled === true;
+  const promptSurface = params.promptSurface ?? "openclaw_main";
+  const sandboxedRuntime = params.sandboxInfo?.enabled === true;
+  const acpSpawnRuntimeEnabled = acpEnabled && !sandboxedRuntime && !params.workerPlacement;
+  // Preserve first caller casing; sparse tool arrays skip absent entries.
+  const visibleTools = new Map<string, string>();
+  (params.toolNames ?? []).forEach((tool) => {
+    const name = tool.trim();
+    const normalized = name.toLowerCase();
+    if (normalized && !visibleTools.has(normalized)) {
+      visibleTools.set(normalized, name);
+    }
+  });
+  const availableTools = new Set([
+    ...visibleTools.keys(),
+    ...normalizeStringEntriesLower(params.capabilityToolNames),
+  ]);
+  const resolveToolName = (normalized: string) => visibleTools.get(normalized) ?? normalized;
+  const hasSessionsSpawn = availableTools.has("sessions_spawn");
+  const sessionLookupTools = ["sessions_list", "sessions_search"].filter((name) =>
+    availableTools.has(name),
+  );
+  const acpHarnessSpawnAllowed = hasSessionsSpawn && acpSpawnRuntimeEnabled;
+  const nativeCommandGuidanceLines = normalizeUniqueStringEntries(
+    params.nativeCommandGuidanceLines,
+  );
+  const toolLines = buildSystemPromptToolLines({
+    visibleTools,
+    availableTools,
+    codeModeActive: params.codeModeActive,
+    promptSurface,
+    acpSpawnRuntimeEnabled,
+  });
+  const toolSchemaDirectoryPrompt = params.toolSchemaDirectoryPrompt?.trim();
+  const renderOpenClawToolWorkflowHints =
+    isOpenClawMainPromptSurface(promptSurface) && params.codeModeActive !== true;
+
+  const hasExec = availableTools.has("exec");
+  const hasProcess = availableTools.has("process");
+  const hasGateway = availableTools.has("gateway");
+  const hasOpenClaw = availableTools.has("openclaw");
+  const restartCommandsEnabled = params.restartCommandsEnabled !== false;
+  const messageToolAvailable = availableTools.has("message");
+  const hasAutomations = availableTools.has(AUTOMATIONS_TOOL_NAME);
+  const readToolName = resolveToolName("read");
+  const waitHints = [
+    hasExec ? `${resolveToolName("exec")} awaitResults=true` : "",
+    hasProcess ? `${resolveToolName("process")}(poll, timeout=<ms>)` : "",
+  ].filter(Boolean);
+  const extraSystemPrompt = params.extraSystemPrompt?.trim();
+  const promptContribution = params.promptContribution;
+  const providerStablePrefix = normalizeProviderPromptBlock(promptContribution?.stablePrefix);
+  const providerDynamicSuffix = normalizeProviderPromptBlock(promptContribution?.dynamicSuffix);
+  const providerSectionOverrides = Object.fromEntries(
+    Object.entries(promptContribution?.sectionOverrides ?? {})
+      .map(([key, value]) => [key, normalizeProviderPromptBlock(value)])
+      .filter(([, value]) => Boolean(value)),
+  ) as Partial<Record<ProviderSystemPromptSectionId, string>>;
+  const isMinimal = promptMode === "minimal";
+  const includeToolGuidance =
+    !isMinimal || availableTools.size > 0 || promptSurface === "cli_backend";
+  const ownerDisplay = params.ownerDisplay === "hash" ? "hash" : "raw";
+  const ownerLine = isMinimal
+    ? undefined
+    : buildOwnerIdentityLine(params.ownerNumbers ?? [], ownerDisplay, params.ownerDisplaySecret);
+  const reasoningHint = params.reasoningTagHint
+    ? [
+        "Internal reasoning ONLY inside <think>...</think>.",
+        "Every reply exactly <think>...</think><final>...</final>; no other text.",
+        "Visible reply only inside <final>; outside discarded.",
+        "Example:",
+        "<think>Short internal reasoning.</think>",
+        "<final>Hey there! What would you like to do next?</final>",
+      ].join(" ")
+    : undefined;
+  const reasoningLevel = params.reasoningLevel ?? "off";
+  const skillsPrompt = params.skillsPrompt?.trim();
+  const runtimeChannel = normalizeOptionalLowercaseString(runtimeInfo?.channel);
+  const runtimeChatType = normalizeChatType(runtimeInfo?.chatType);
+  const runtimeCapabilities = runtimeInfo?.capabilities ?? [];
+  const runtimeCapabilitiesLower = new Set(normalizeStringEntriesLower(runtimeCapabilities));
+  const inlineButtonsEnabled = runtimeCapabilitiesLower.has("inlinebuttons");
+  const collapsibleDetailsSupported = runtimeCapabilitiesLower.has("markdowndetails");
+  const threadBoundAcpSpawnEnabled = runtimeCapabilitiesLower.has("threadbound-acp-spawn");
+  const proactiveSubagentOrchestration = params.proactiveSubagentOrchestration === true;
+  const { inTurnCollectionGuidance, delegationSection, sessionsSpawnHint } =
+    buildSubagentPromptGuidance({
+      mode: proactiveSubagentOrchestration
+        ? "suggest"
+        : (params.subagentDelegationMode ?? "suggest"),
+      isMinimal,
+      availableTools,
+      sessionKey: runtimeInfo?.sessionKey,
+      resolveToolName,
+      workerPlacement: params.workerPlacement,
+    });
+  const sourceMessageToolOnly = params.sourceReplyDeliveryMode === "message_tool_only";
+  const messageChannelOptions = availableTools.has("message")
+    ? buildMessageChannelOptions(runtimeChannel)
+    : undefined;
+  const silentReplyPromptMode = resolveSilentReplyPromptMode(params);
+  const sandboxContainerWorkspace = params.sandboxInfo?.containerWorkspaceDir?.trim();
+  const sanitizedWorkspaceDir = sanitizeForPromptLiteral(params.workspaceDir);
+  const runtimeCwd = params.runtimeCwd ?? params.workspaceDir;
+  const hasSeparateRuntimeCwd = !sandboxedRuntime && runtimeCwd !== params.workspaceDir;
+  const sanitizedSandboxContainerWorkspace = sandboxContainerWorkspace
+    ? sanitizeForPromptLiteral(sandboxContainerWorkspace)
+    : "";
+  const elevated = hasExec ? params.sandboxInfo?.elevated : undefined;
+  const fullAccessBlockedReasonLabel =
+    elevated?.fullAccessAvailable === false
+      ? formatFullAccessBlockedReason(elevated.fullAccessBlockedReason)
+      : undefined;
+  const displayWorkspaceDir =
+    params.sandboxInfo?.enabled && sanitizedSandboxContainerWorkspace
+      ? sanitizedSandboxContainerWorkspace
+      : sanitizedWorkspaceDir;
+  // Reply file paths (#202534): repo-relative paths in a reply opened from the session
+  // workspace instead of the repository, so chat file links showed "session file not found".
+  const workspaceGuidance =
+    params.sandboxInfo?.enabled && sanitizedSandboxContainerWorkspace
+      ? `File tools use host workspace ${sanitizedWorkspaceDir}.${hasExec ? ` exec uses container ${sanitizedSandboxContainerWorkspace} or relative workdir paths; never host paths. Prefer relative paths for both.` : ""} Reply file paths: relative ones resolve from the working directory; write others as absolute paths.`
+      : "Single global file workspace unless explicitly told otherwise. Reply file paths: relative ones resolve from the working directory; write others as absolute paths.";
+  const workspaceOnlyGuidance =
+    params.fsWorkspaceOnly === true
+      ? `tools.fs.workspaceOnly ON: outputs that file tools need to read or write later stay in ${hasSeparateRuntimeCwd ? "working directory" : "workspace"}, preferably \`.openclaw/tmp/\`. Keep the provided TMPDIR, TMP, and TEMP values so temporary files stay in owned scratch; avoid explicit /tmp paths.`
+      : "";
+  const directorySection = hasSeparateRuntimeCwd
+    ? [
+        "## Directory Roles",
+        `Working directory: ${sanitizeForPromptLiteral(runtimeCwd)} (tools, deliverables, and relative reply file paths; write other files as absolute paths).`,
+        `Agent workspace: ${sanitizedWorkspaceDir} (AGENTS.md/SOUL.md, other agent instructions, MEMORY.md/memory only; use absolute paths).`,
+      ]
+    : ["## Workspace", `Working directory: ${displayWorkspaceDir}`];
+  const careSection = buildCareSection({
+    controlToolsAvailable: availableTools.has("openclaw") || availableTools.has("gateway"),
+  });
+  const { section: skillsSection, skillsPrompt: renderedSkillsPrompt } = buildSkillsSection({
+    skillsPrompt,
+    readToolName,
+    codeModeActive: params.codeModeActive,
+    promptSurface,
+    visibleTools,
+    availableTools,
+    deferredToolsDirectlyCallable: params.deferredToolsDirectlyCallable,
+  });
+  params.onRenderedSkillsPrompt?.(renderedSkillsPrompt);
+  const memorySection =
+    isMinimal || params.includeMemorySection === false
+      ? []
+      : buildMemoryPromptSection(
+          {
+            availableTools,
+            citationsMode: params.memoryCitationsMode,
+            agentId: runtimeInfo?.agentId,
+            agentSessionKey: runtimeInfo?.sessionKey,
+            sandboxed: sandboxedRuntime,
+            projectKey: params.projectKey,
+          },
+          params.preparedMemoryPrompt,
+        );
+  const docsSection = isMinimal
+    ? []
+    : buildDocumentationSection({
+        docsPath: params.docsPath,
+        sourcePath: params.sourcePath,
+        readToolName:
+          visibleTools.has("read") || promptSurface === "cli_backend" ? readToolName : undefined,
+        availableTools,
+        sandboxed: sandboxedRuntime,
+      });
+  const workspaceNotes = normalizeStringEntries(params.workspaceNotes);
+
+  const preparedContextFiles = prepareContextFilesForPrompt(
+    filterProjectScopedCuratedContextFiles({
+      contextFiles: params.contextFiles,
+      activeProjectKeys: params.activeProjectKeys,
+    }).filter((file) => file.path.trim().length > 0),
+  );
+  // Cache keys and bootstrap checks retain the original ordered file objects.
+  const contextFiles = preparedContextFiles.map(({ file }) => file);
+  const bootstrapSystemPromptSections = buildBootstrapSystemPromptSection({
+    bootstrapMode: params.bootstrapMode,
+    bootstrapCompleted: params.bootstrapCompleted,
+    bootstrapContextInjected: contextFiles.some((file) => isBootstrapContextFile(file.path)),
+  });
+  const bootstrapTruncationNotice = params.bootstrapTruncationNotice?.trim();
+  if (bootstrapTruncationNotice) {
+    bootstrapSystemPromptSections.push(
+      "## Bootstrap Context Notice",
+      bootstrapTruncationNotice,
+      "",
+    );
+  }
+  const stablePrefixCacheKey = sha256Hex(
+    JSON.stringify({
+      promptMode,
+      interactionStyle: providerSectionOverrides.interaction_style,
+      executionBias: providerSectionOverrides.execution_bias,
+      providerStablePrefix,
+      reasoningHint,
+      directorySection,
+      workspaceOnlyGuidance,
+      workspaceNotes,
+      bootstrapSystemPromptSections,
+      stableContextFiles: contextFiles,
+    }),
+  );
+  // Every section of the manifest renders here; region and order come from the manifest.
+  const sectionRenderers: Record<SystemPromptSectionId, () => PromptLine> = {
+    identity: () => "You are a personal assistant running inside OpenClaw.",
+    interaction_style: () => providerSectionOverrides.interaction_style,
+    execution_bias: () =>
+      providerSectionOverrides.execution_bias || (!isMinimal && buildExecutionBiasSection()),
+    promised_work: () => buildPromisedWorkPromptSection(),
+    provider_stable_prefix: () => providerStablePrefix,
+    runtime_context: () => buildRuntimeContextSection(),
+    workspace: () => [directorySection, workspaceOnlyGuidance, workspaceNotes],
+    bootstrap: () => bootstrapSystemPromptSections,
+    workspace_files: () => [
+      "## Workspace Files (injected)",
+      "User-editable; OpenClaw loads below as Project Context.",
+    ],
+    reasoning_format: () => reasoningHint && ["## Reasoning Format", reasoningHint],
+    project_context: () => buildProjectContextSection(preparedContextFiles),
+    // Admitted capabilities and refreshed catalogs belong to this run. Keep whole
+    // instruction sections at system authority without rewriting cached project context.
+    tooling: () =>
+      buildSystemPromptToolingSection({
+        includeToolGuidance,
+        toolLines,
+        toolSchemaDirectoryPrompt,
+        promptSurface,
+        availableTools,
+        webSearchUnconfigured: params.webSearchUnconfigured,
+        mcpServerInstructions: params.mcpServerInstructions,
+      }),
+    workspace_guidance: () => !hasSeparateRuntimeCwd && workspaceGuidance,
+    tool_workflow: () => [
+      renderOpenClawToolWorkflowHints && [
+        waitHints.length > 0 && `Wait: end turn if exit wakes you, else ${waitHints.join(" or ")}.`,
+        sessionsSpawnHint,
+        availableTools.has("screen") &&
+          "`screen` present: web/app turn may drive UI; messaging turn: don't.",
+        // The repeat is noticed during ordinary work, not while reading the
+        // automations schema, so this trigger cannot live in that tool's
+        // description; it is gated on the tool so it vanishes when absent.
+        // Create enabled: a failing enabled job is alerted and auto-disabled
+        // by the scheduler, while a job left disabled pending confirmation
+        // is watched by nothing and dies silently.
+        hasAutomations && [
+          `If \`${resolveToolName(AUTOMATIONS_TOOL_NAME)}\` exposes list/add/run/remove, on the same job's 3rd request: do it, list (no duplicates), offer a routine, confirm schedule+task, create it, force \`run\` once; remove if test fails.`,
+        ],
+      ],
+      nativeCommandGuidanceLines,
+      acpHarnessSpawnAllowed && [
+        'ACP ("do in claude code/cursor/gemini/opencode"): `sessions_spawn(runtime:"acp")` (set `agentId` unless `acp.defaultAgent`; one-shot `mode:"run"` without thread-capable channel—never claim binding or route through local subagent/PTY).',
+      ],
+      renderOpenClawToolWorkflowHints &&
+        sessionLookupTools.length > 0 &&
+        `Other chat/group/session absent from context: check ${sessionLookupTools.map((name) => `\`${name}\``).join("/")} before claiming no access.`,
+      hasProcess &&
+        "Before input: process log; log/poll shows waitingForInput/stdinWritable. Lost id: process list.",
+      hasSessionsSpawn && inTurnCollectionGuidance,
+      buildMediaGenerationToolLines(availableTools),
+    ],
+    tool_call_style: () =>
+      includeToolGuidance &&
+      (providerSectionOverrides.tool_call_style || buildToolCallStyleSection()),
+    care: () => careSection,
+    openclaw_control: () =>
+      buildOpenClawControlSection({
+        hasOpenClaw,
+        hasGateway,
+        hasExec,
+        restartCommandsEnabled,
+        setupIssue: params.openClawSetupIssue,
+      }),
+    skills: () => skillsSection,
+    tool_guidance: () => listToolPromptGuidance(availableTools),
+    session_project: () => params.sessionProjectGuidance,
+    memory: () => memorySection,
+    model_aliases: () =>
+      params.modelAliasLines &&
+      params.modelAliasLines.length > 0 &&
+      !isMinimal && [
+        "## Model Aliases",
+        "Model override: aliases are shortcuts for unqualified model requests. Use explicit provider/model references verbatim; do not substitute an alias or another provider.",
+        params.modelAliasLines.join("\n"),
+      ],
+    documentation: () => docsSection,
+    sandbox: () =>
+      params.sandboxInfo?.enabled && [
+        "## Sandbox",
+        "Sandbox runtime; tools execute in Docker. Policy may hide tools.",
+        "Subagents stay sandboxed without elevated/host access; host read/write depends on this session's tools and permissions.",
+        hasSessionsSpawn && acpEnabled
+          ? 'Sandbox blocks ACP spawn. Use `sessions_spawn(runtime:"subagent")`.'
+          : "",
+        params.sandboxInfo.containerWorkspaceDir
+          ? `Sandbox container workdir: ${sanitizeForPromptLiteral(params.sandboxInfo.containerWorkspaceDir)}`
+          : "",
+        params.sandboxInfo.workspaceDir
+          ? `Sandbox host mount source (file tools bridge only; not valid inside sandbox exec): ${sanitizeForPromptLiteral(params.sandboxInfo.workspaceDir)}`
+          : "",
+        params.sandboxInfo.workspaceAccess
+          ? `Agent workspace access: ${params.sandboxInfo.workspaceAccess}${
+              params.sandboxInfo.agentWorkspaceMount
+                ? ` (mounted at ${sanitizeForPromptLiteral(params.sandboxInfo.agentWorkspaceMount)})`
+                : ""
+            }`
+          : "",
+        params.sandboxInfo.browserBridgeUrl ? "Sandbox browser: enabled." : "",
+        params.sandboxInfo.hostBrowserAllowed === true
+          ? "Host browser control: allowed."
+          : params.sandboxInfo.hostBrowserAllowed === false
+            ? "Host browser control: blocked."
+            : "",
+        elevated?.allowed
+          ? "Elevated exec is available for this session."
+          : elevated
+            ? "Elevated exec is unavailable for this session."
+            : "",
+        elevated?.allowed
+          ? `User can toggle with /elevated on|off|ask${elevated.fullAccessAvailable ? "|full" : ""}.`
+          : "",
+        elevated?.allowed
+          ? `You may also send /elevated on|off|ask${elevated.fullAccessAvailable ? "|full" : ""} when needed.`
+          : "",
+        elevated?.fullAccessAvailable === false
+          ? `Auto-approved /elevated full is unavailable here (${fullAccessBlockedReasonLabel}).`
+          : "",
+        elevated && !elevated.allowed
+          ? "Do not tell the user to switch to /elevated full in this session."
+          : "",
+      ],
+    project_memory: () => normalizeStringEntries(params.projectMemoryBootstrap),
+    delegation: () => [
+      acpHarnessSpawnAllowed &&
+        threadBoundAcpSpawnEnabled && [
+          runtimeChannel === "discord" &&
+            'Discord ACP default: persistent thread (`thread:true`, `mode:"session"`) unless user says otherwise.',
+          'ACP thread: only `sessions_spawn(runtime:"acp", thread:true)`; never create a messaging thread for it.',
+        ],
+      buildProactiveSubagentOrchestrationSection({
+        enabled: proactiveSubagentOrchestration,
+        hasSessionsSpawn,
+      }),
+      delegationSection,
+    ],
+    elevated_level: () =>
+      params.sandboxInfo?.enabled && elevated
+        ? elevated.allowed && elevated.fullAccessAvailable
+          ? `Current elevated level: ${elevated.defaultLevel} (ask runs exec on host with approvals; full auto-approves).`
+          : elevated.allowed
+            ? `Current elevated level: ${elevated.defaultLevel} (full auto-approval unavailable here; use ask/on instead).`
+            : "Current elevated level: off (elevated exec unavailable)."
+        : "",
+    // TRANSITIONAL(marker-retirement): bracket directives remain for automatic replies.
+    output_directives: () =>
+      !isMinimal &&
+      (!sourceMessageToolOnly || messageToolAvailable) &&
+      buildAssistantOutputDirectivesSection({
+        sourceMessageToolOnly,
+        messageToolAvailable,
+        runtimeChannel,
+      }),
+    silent_replies: () =>
+      !isMinimal &&
+      silentReplyPromptMode !== "none" && [
+        "## Silent Replies",
+        `Nothing to say: entire reply exactly uppercase ${SILENT_REPLY_TOKEN}, without Markdown, punctuation, quotes, or other text.`,
+        `Only that whole reply is silent. A literal leading ${SILENT_REPLY_TOKEN} followed by a newline removes just that line; all remaining text is visible. ${SILENT_REPLY_TOKEN} discards anything written this turn that was not sent, so send confirmations before ending silently.`,
+      ],
+    // Approval UI and owner identity vary by turn, so keep both below the stable prefix.
+    // A tool_call_style override owns the complete section and suppresses default guidance.
+    exec_approval: () =>
+      !providerSectionOverrides.tool_call_style &&
+      hasExec &&
+      buildExecApprovalPromptGuidance({
+        runtimeChannel: params.runtimeInfo?.channel,
+        inlineButtonsEnabled,
+        runtimeCapabilities,
+      }),
+    authorized_senders: () => ownerLine && ["## Authorized Senders", ownerLine],
+    ui_presentation: () =>
+      !isMinimal &&
+      buildUiPresentationPrompt({
+        screenToolName: availableTools.has("screen") ? resolveToolName("screen") : undefined,
+        messageTool: messageToolAvailable ? params.messageTool : undefined,
+        showWidgetToolName: availableTools.has("show_widget")
+          ? resolveToolName("show_widget")
+          : undefined,
+        dashboardToolName: availableTools.has("dashboard")
+          ? resolveToolName("dashboard")
+          : undefined,
+        portalToolName: availableTools.has("portal") ? resolveToolName("portal") : undefined,
+      }),
+    control_ui: () =>
+      !isMinimal &&
+      runtimeChannel === "webchat" && [
+        (!sourceMessageToolOnly || messageToolAvailable) && [
+          "## Control UI Embed",
+          "`[embed ...]` renders inline bubbles on Control UI/webchat only (use regular links elsewhere; quote attributes; hosted Canvas refs/URLs or YouTube URLs only—never local/file:// or arbitrary URLs).",
+          sourceMessageToolOnly
+            ? "- Files: message attachment fields."
+            : messageToolAvailable
+              ? "- Attachments: `MEDIA:`; local HTML reports: `message(action=send, media=<path>)`."
+              : "- Attachments: `MEDIA:`.",
+          '- Hosted doc (stage in profile-scoped root, prefer `ref`): `[embed ref="cv_123" title="Status" height="320" /]` or `url="/__openclaw__/canvas/documents/cv_123/index.html"`.',
+          '- YouTube: `[embed url="https://www.youtube.com/watch?v=VIDEO_ID" title="Video" /]` (no widget needed).',
+        ],
+        "## Control UI Side Chat",
+        `- Operator has a read-only Side chat for status/explanations; do not burn main-thread turns${hasSessionsSpawn ? " or spawn subagents (`sessions_spawn` is for delegated deliverables)" : ""} merely to summarize status or re-explain recent work.`,
+      ],
+    messaging: () =>
+      buildMessagingSection({
+        isMinimal,
+        availableTools,
+        inlineButtonsEnabled,
+        customInlineButtonHint: params.runtimeInfo?.customInlineButtonHint,
+        runtimeChannel,
+        runtimeChatType,
+        messageChannelOptions,
+        messageToolHints: params.messageToolHints,
+        sourceReplyDeliveryMode: params.sourceReplyDeliveryMode,
+        requireExplicitMessageTarget: params.requireExplicitMessageTarget,
+        silentReplyPromptMode,
+      }),
+    // Capability-gated reply guidance stays below the cache boundary so channel changes
+    // cannot alter the byte-identical stable prefix shared across sessions.
+    collapsible_details: () =>
+      !isMinimal &&
+      collapsibleDetailsSupported && [
+        "## Collapsible Details",
+        "Supports `<details><summary>Label</summary> ... </details>` (on their own lines) for optional depth (derivations, logs, examples). Keep the primary answer and required actions outside.",
+      ],
+    voice: () => !isMinimal && params.ttsHint?.trim() && ["## Voice (TTS)", params.ttsHint.trim()],
+    conversation_context: () =>
+      extraSystemPrompt && [
+        promptMode === "minimal" ? "## Subagent Context" : "## Conversation Context",
+        extraSystemPrompt,
+      ],
+    reactions: () => {
+      if (!params.reactionGuidance) {
+        return undefined;
+      }
+      const { level, channel } = params.reactionGuidance;
+      const guidanceText =
+        level === "minimal"
+          ? [
+              `${channel} reactions: MINIMAL.`,
+              "Only important request/confirmation or sparse genuine sentiment.",
+              "Never routine messages/own replies. Max ~1 per 5-10 exchanges.",
+            ].join("\n")
+          : [
+              `${channel} reactions: EXTENSIVE.`,
+              "React naturally for acknowledgment, sentiment, interesting/humorous/notable content, understanding/agreement.",
+            ].join("\n");
+      return ["## Reactions", guidanceText];
+    },
+    provider_dynamic_suffix: () => providerDynamicSuffix,
+    // Watched sessions change rarely but per-session; keep them below the cache
+    // boundary so the shared stable prefix stays byte-identical across sessions.
+    watched_sessions: () => buildWatchedSessionsPromptLines(params.preparedWatchedSessions),
+    runtime: () => [
+      "## Runtime",
+      runtimeInfo?.gitCoauthorPrompt,
+      modelIdentityLine,
+      `Reasoning=${reasoningLevel}; hidden unless on/stream.${params.reasoningCommandsEnabled === false ? "" : " Toggle /reasoning; /status shows when enabled."}`,
+      // Only Runtime facts may move behind tools. Close the region before callers
+      // append hook instructions or permission notices that must retain their role.
+      SYSTEM_PROMPT_RELOCATABLE_BOUNDARY,
+      `${buildRuntimeLine(blindRuntime(runtimeInfo), runtimeChannel, runtimeCapabilities)}${SYSTEM_PROMPT_RELOCATABLE_BOUNDARY_END}`,
+    ],
+  };
+  return { sectionRenderers, stablePrefixCacheKey };
+}
+
+export function buildAgentSystemPrompt(params: AgentSystemPromptParams): string {
+  const prepared = prepareAgentSystemPrompt(params);
+  if (typeof prepared === "string") {
+    return prepared;
+  }
+  const renderRegion = (region: SystemPromptSectionRegion) =>
+    SYSTEM_PROMPT_SECTIONS.filter((section) => section.region === region).map((section) =>
+      prepared.sectionRenderers[section.id](),
+    );
+  const stablePrefix = cacheStablePromptPrefix(prepared.stablePrefixCacheKey, () =>
+    joinPromptLines([...renderRegion("stable"), SYSTEM_PROMPT_CACHE_BOUNDARY]),
+  );
+  return blindWorkspace(
+    joinPromptLines([stablePrefix, ...renderRegion("dynamic"), ...renderRegion("runtime")]),
+    params,
+  );
+}
+
+/** @internal UTF-8 bytes each manifest section renders; the budget gate test measures with it. */
+export function measureAgentSystemPromptSections(
+  params: AgentSystemPromptParams,
+): Map<SystemPromptSectionId, number> {
+  const prepared = prepareAgentSystemPrompt(params);
+  return new Map(
+    typeof prepared === "string"
+      ? []
+      : SYSTEM_PROMPT_SECTIONS.map((section) => [
+          section.id,
+          Buffer.byteLength(joinPromptLines([prepared.sectionRenderers[section.id]()]), "utf8"),
+        ]),
+  );
+}
