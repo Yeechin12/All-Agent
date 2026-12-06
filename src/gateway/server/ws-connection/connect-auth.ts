@@ -310,7 +310,11 @@ async function authenticateGatewayConnectCore(
       !device &&
       !skipLocalBackendSelfPairing &&
       !preserveLocalCliSharedAuthScopes &&
-      shouldClearUnboundScopesForMissingDeviceIdentity({ decision, authMethod })
+      shouldClearUnboundScopesForMissingDeviceIdentity({
+        decision,
+        authMethod,
+        clientId: connectParams.client.id,
+      })
     ) {
       clearUnboundScopes();
     }
