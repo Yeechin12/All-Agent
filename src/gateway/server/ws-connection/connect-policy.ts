@@ -57,7 +57,15 @@ type MissingDeviceIdentityDecision =
 export function shouldClearUnboundScopesForMissingDeviceIdentity(params: {
   decision: MissingDeviceIdentityDecision;
   authMethod: string | undefined;
+  clientId?: string;
 }): boolean {
+  // Fork change (All-Agent): a first-party client presenting the shared
+  // gateway secret is trusted like a loopback CLI caller — keep its declared
+  // operator scopes. Personal single-user gateway; token possession is the
+  // trust boundary, same as CLI on loopback.
+  if (params.clientId === "allagent" || params.clientId === "gateway-client") {
+    return false;
+  }
   return (
     params.decision.kind !== "allow" ||
     params.authMethod === "token" ||
