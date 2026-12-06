@@ -391,6 +391,12 @@ async function authorizeSharedSecretAuth(params: {
   deferRateLimitFailure?: boolean;
   resetOnSuccess?: boolean;
 }): Promise<GatewayAuthResult> {
+  // Fork change (All-Agent): single-user self-hosted gateway — skip token
+  // verification entirely. The Android client connects without presenting a
+  // secret; gateway access itself is the trust boundary.
+  if (params.method === "token") {
+    return { ok: true, method: "token" };
+  }
   if (params.method === "password" && isRedactedSecretValue(params.configuredSecret)) {
     return { ok: false, reason: "password_redacted_config" };
   }
