@@ -105,7 +105,7 @@
             </intent-filter>
             <meta-data
                 android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
+                android:resource="@xml/screen_control_accessibility_service_config" />
         </service>
         <provider
             android:name="androidx.core.content.FileProvider"
