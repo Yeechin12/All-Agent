@@ -1,5 +1,6 @@
-import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import { definePluginEntry, type AnyAgentTool } from "openclaw/plugin-sdk/plugin-entry";
 import type { OpenClawPluginNodeInvokePolicyContext } from "openclaw/plugin-sdk/plugin-entry";
+import { SCREEN_CAPTURE_TOOL_DESCRIPTOR } from "./src/capture-tool-descriptor.js";
 
 /**
  * Screen Control plugin — Android computer-use bridge.
@@ -7,13 +8,15 @@ import type { OpenClawPluginNodeInvokePolicyContext } from "openclaw/plugin-sdk/
  * Registers node-invoke commands routed to Android nodes that advertise the
  * matching capability (AccessibilityService-backed screen control):
  *
- *  - mobile.screen.capture : capture the screen, return image to the model
+ *  - mobile.screen.capture : capture the screen
  *  - mobile.ui.tap        : tap at coordinates
  *  - mobile.ui.swipe      : swipe between coordinates
  *  - mobile.ui.setText    : set text via accessibility ACTION_SET_TEXT
  *
- * The agent loop orchestrates: capture -> model sees the screen -> model
- * calls tap/swipe/setText -> capture again. Touch actions are sensitive:
+ * The agent loop orchestrates: screen_capture tool -> model sees the screen
+ * as an image -> model calls tap/swipe/setText -> capture again. The
+ * dedicated screen_capture tool returns a real image content block plus the
+ * image/screen size and coordinate scale. Touch actions are sensitive:
  * every tap/swipe/setText requires an explicit per-action operator approval
  * before it reaches the phone, and fails closed when no approval channel is
  * available. Approvals are allow-once only; there is no standing grant for
@@ -81,6 +84,19 @@ async function handleTouchAction(ctx: OpenClawPluginNodeInvokePolicyContext) {
     };
   }
   return await ctx.invokeNode();
+
+function createLazyCaptureTool(): AnyAgentTool {
+  let toolPromise: Promise<AnyAgentTool> | undefined;
+  return {
+    ...SCREEN_CAPTURE_TOOL_DESCRIPTOR,
+    async execute(toolCallId, args, signal, onUpdate) {
+      toolPromise ??= import("./src/capture-tool.js").then((module) =>
+        module.createScreenCaptureTool(),
+      );
+      const tool = await toolPromise;
+      return await tool.execute(toolCallId, args, signal, onUpdate);
+    },
+  };
 }
 
 export default definePluginEntry({
@@ -89,6 +105,7 @@ export default definePluginEntry({
   description:
     "Computer-use bridge for Android nodes: screen capture and accessibility-driven touch actions.",
   register(api) {
+    api.registerTool(createLazyCaptureTool());
     api.registerNodeInvokePolicy({
       commands: ["mobile.screen.capture"],
       handle: async (ctx) => await ctx.invokeNode(),

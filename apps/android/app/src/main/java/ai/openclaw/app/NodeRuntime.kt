@@ -98,6 +98,7 @@ import ai.openclaw.app.node.resolveGatewayAccentArgb
 import ai.openclaw.app.node.resolveGatewayThemeFamily
 import ai.openclaw.app.node.resolveGatewayThemeMode
 import ai.openclaw.app.node.resolveProfileAccentArgb
+import ai.openclaw.app.screencontrol.AutoAccessibilityService
 import ai.openclaw.app.systemagent.SystemAgentChatController
 import ai.openclaw.app.systemagent.SystemAgentGatewayAccess
 import ai.openclaw.app.voice.AndroidOnDeviceVoiceWakeRecognizer
@@ -131,7 +132,9 @@ import ai.openclaw.wear.shared.WearReplyText
 import ai.openclaw.wear.shared.WearReplyTextPage
 import ai.openclaw.wear.shared.WearReplyTextStatus
 import android.Manifest
+import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
@@ -1054,7 +1057,12 @@ class NodeRuntime internal constructor(
 
   private val mobileUiHandler = MobileUiHandler()
   private val screenControlHandler = ScreenControlHandler(appContext = appContext)
-  private var lastMobileUiConnected = mobileUiHandler.isConnected.value
+  private var lastAccessibilitySurface =
+    Triple(
+      mobileUiHandler.isConnected.value,
+      AutoAccessibilityService.isConnected.value,
+      prefs.accessibilityControlEnabled.value,
+    )
 
   private val invokeDispatcher: InvokeDispatcher =
     InvokeDispatcher(
@@ -1119,10 +1127,14 @@ class NodeRuntime internal constructor(
       motionActivityAvailable = { motionHandler.isActivityAvailable() },
       motionPedometerAvailable = { motionHandler.isPedometerAvailable() },
       mobileUiAvailable = {
-        SensitiveFeatureConfig.accessibilityControlEnabled && mobileUiHandler.isConnected.value
+        SensitiveFeatureConfig.accessibilityControlEnabled &&
+          prefs.accessibilityControlEnabled.value &&
+          mobileUiHandler.isConnected.value
       },
       screenControlAvailable = {
-        SensitiveFeatureConfig.accessibilityControlEnabled && screenControlHandler.isReady()
+        SensitiveFeatureConfig.accessibilityControlEnabled &&
+          prefs.accessibilityControlEnabled.value &&
+          screenControlHandler.isReady()
       },
       notificationsAvailable = {
         prefs.notificationForwardingEnabled.value &&
@@ -3094,10 +3106,17 @@ class NodeRuntime internal constructor(
 
     if (mode == NodeRuntimeMode.Live) {
       invalidateVoiceWakeWordsForGateway()
+      reconcileScreenControlComponent()
       scope.launch {
-        mobileUiHandler.isConnected.collect { connected ->
-          if (connected == lastMobileUiConnected) return@collect
-          lastMobileUiConnected = connected
+        combine(
+          mobileUiHandler.isConnected,
+          AutoAccessibilityService.isConnected,
+          prefs.accessibilityControlEnabled,
+        ) { mobileUi, screenControl, switchEnabled ->
+          Triple(mobileUi, screenControl, switchEnabled)
+        }.collect { surface ->
+          if (surface == lastAccessibilitySurface) return@collect
+          lastAccessibilitySurface = surface
           // Node surface only: a full operator refresh would drop in-flight chat.
           refreshAcceptedGatewayConnection(refreshOperator = false)
         }
@@ -4438,6 +4457,32 @@ class NodeRuntime internal constructor(
       connectWithAuth(endpoint = endpoint, auth = resolveGatewayConnectAuth(endpoint)) {
         beginConnectAttempt(endpoint)
       }
+    }
+  }
+
+  /**
+   * The screen-control accessibility service is declared disabled in the
+   * manifest so it stays out of system Accessibility settings until the
+   * in-app switch turns it on. Reconcile the component state with the switch
+   * at startup so upgrades (and cleared app data) cannot leave the service
+   * visible or bound while the switch is off, and switch-on users keep it.
+   */
+  private fun reconcileScreenControlComponent() {
+    val enabled =
+      SensitiveFeatureConfig.accessibilityControlEnabled &&
+        prefs.accessibilityControlEnabled.value
+    val state =
+      if (enabled) {
+        PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+      } else {
+        PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+      }
+    runCatching {
+      appContext.packageManager.setComponentEnabledSetting(
+        ComponentName(appContext, AutoAccessibilityService::class.java),
+        state,
+        PackageManager.DONT_KILL_APP,
+      )
     }
   }
 

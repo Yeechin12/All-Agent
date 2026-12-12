@@ -32,57 +32,108 @@ class ScreenControlHandler(private val appContext: Context) {
     /** True when the accessibility service is bound (user enabled it in settings). */
     fun isReady(): Boolean = ScreenControl.isReady()
 
-    /** Handles mobile.screen.capture: returns the screen as a base64 PNG. */
-    suspend fun handleCapture(_paramsJson: String?): InvokeResult {
+    /**
+     * Handles mobile.screen.capture: returns the screen as base64 image data.
+     *
+     * Params (all optional): maxWidth (default 1080, clamped 320..1200 so the
+     * image stays within downstream tool-image limits), quality (JPEG,
+     * default 80), format ("jpeg" default, or "png"). The payload reports the
+     * returned image size, the original screen size, and the scale between
+     * them so callers can map image coordinates back to screen pixels for
+     * tap/swipe. Captures are serialized; a concurrent invoke gets
+     * SCREENSHOT_BUSY instead of a stale frame or a rate-limit failure.
+     */
+    suspend fun handleCapture(paramsJson: String?): InvokeResult {
+        val params = parseJsonParamsObject(paramsJson)
+        val maxWidth = (params?.readNumber("maxWidth")?.toInt() ?: DEFAULT_CAPTURE_MAX_WIDTH)
+            .coerceIn(MIN_CAPTURE_MAX_WIDTH, MAX_CAPTURE_MAX_WIDTH)
+        val quality = (params?.readNumber("quality")?.toInt() ?: DEFAULT_CAPTURE_QUALITY)
+            .coerceIn(1, 100)
+        val format = params?.readString("format")?.lowercase()
+        val usePng = format == "png"
         if (!captureMutex.tryLock()) {
             return nodeInvokeError("SCREENSHOT_BUSY", "another screen capture is in progress")
         }
         try {
-            return captureLocked()
+            return captureLocked(maxWidth, quality, usePng)
         } finally {
             captureMutex.unlock()
         }
     }
 
-    private suspend fun captureLocked(): InvokeResult =
-        withContext(Dispatchers.Main) {
-            try {
-                val bitmap = suspendCancellableBitmap { onResult ->
+    private suspend fun captureLocked(
+        maxWidth: Int,
+        quality: Int,
+        usePng: Boolean,
+    ): InvokeResult {
+        return try {
+            val bitmap = withContext(Dispatchers.Main) {
+                suspendCancellableBitmap { onResult ->
                     ScreenControl.screenshot(onResult)
                 }
-                if (bitmap == null) {
-                    return@withContext nodeInvokeError(
-                        "SCREENSHOT_UNAVAILABLE",
-                        "accessibility screenshot failed (service not connected, rate-limited, or secure window)",
-                    )
-                }
-                val width = bitmap.width
-                val height = bitmap.height
-                val (bytes, mime) =
-                    try {
-                        compressPng(bitmap)
-                    } finally {
-                        bitmap.recycle()
-                    }
-                InvokeResult.ok(
-                    Json.encodeToString(
-                        buildJsonObject {
-                            put("mimeType", mime)
-                            put("width", width)
-                            put("height", height)
-                            put("image", "data:$mime;base64,${Base64.getEncoder().encodeToString(bytes)}")
-                        },
-                    ),
-                )
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Throwable) {
-                InvokeResult.error(
-                    code = "SCREENSHOT_FAILED",
-                    message = err.message ?: "screenshot failed",
+            }
+            if (bitmap == null) {
+                return nodeInvokeError(
+                    "SCREENSHOT_UNAVAILABLE",
+                    "accessibility screenshot failed (service not connected, rate-limited, or secure window)",
                 )
             }
+            withContext(Dispatchers.Default) {
+                encodeCapture(bitmap, maxWidth, quality, usePng)
+            }
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Throwable) {
+            InvokeResult.error(
+                code = "SCREENSHOT_FAILED",
+                message = err.message ?: "screenshot failed",
+            )
         }
+    }
+
+    private fun encodeCapture(
+        bitmap: Bitmap,
+        maxWidth: Int,
+        quality: Int,
+        usePng: Boolean,
+    ): InvokeResult {
+        val screenWidth = bitmap.width
+        val screenHeight = bitmap.height
+        val (width, height) = captureScaledSize(screenWidth, screenHeight, maxWidth)
+        var scaled: Bitmap? = null
+        try {
+            val target =
+                if (width == screenWidth && height == screenHeight) {
+                    bitmap
+                } else {
+                    Bitmap.createScaledBitmap(bitmap, width, height, true).also { scaled = it }
+                }
+            val out = ByteArrayOutputStream()
+            val compressFormat =
+                if (usePng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+            if (!target.compress(compressFormat, quality, out) || out.size() == 0) {
+                return nodeInvokeError("SCREENSHOT_FAILED", "screenshot encoding failed")
+            }
+            val mime = if (usePng) "image/png" else "image/jpeg"
+            return InvokeResult.ok(
+                Json.encodeToString(
+                    buildJsonObject {
+                        put("format", if (usePng) "png" else "jpeg")
+                        put("mimeType", mime)
+                        put("base64", Base64.getEncoder().encodeToString(out.toByteArray()))
+                        put("width", width)
+                        put("height", height)
+                        put("screenWidth", screenWidth)
+                        put("screenHeight", screenHeight)
+                        put("scale", if (width > 0) screenWidth.toDouble() / width else 1.0)
+                    },
+                ),
+            )
+        } finally {
+            scaled?.recycle()
+            bitmap.recycle()
+        }
+    }
 
     /** Handles mobile.ui.tap at screen coordinates. */
     suspend fun handleTap(paramsJson: String?): InvokeResult {
@@ -175,9 +226,16 @@ class ScreenControlHandler(private val appContext: Context) {
         const val SCREENSHOT_TIMEOUT_MS = 5_000L
     }
 
-    private fun compressPng(bitmap: Bitmap): Pair<ByteArray, String> {
-        val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-        return out.toByteArray() to "image/png"
-    }
+}
+
+internal const val DEFAULT_CAPTURE_MAX_WIDTH = 1080
+internal const val MIN_CAPTURE_MAX_WIDTH = 320
+internal const val MAX_CAPTURE_MAX_WIDTH = 1200
+internal const val DEFAULT_CAPTURE_QUALITY = 80
+
+/** Downscales to maxWidth preserving aspect ratio; never upscales. */
+internal fun captureScaledSize(width: Int, height: Int, maxWidth: Int): Pair<Int, Int> {
+    if (width <= maxWidth || width <= 0) return width to height
+    val scaledHeight = (height.toDouble() * maxWidth / width).toInt().coerceAtLeast(1)
+    return maxWidth to scaledHeight
 }

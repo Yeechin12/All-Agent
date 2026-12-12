@@ -1,5 +1,6 @@
 package ai.openclaw.app.accessibility
 
+import ai.openclaw.app.screencontrol.AutoAccessibilityService
 import android.content.ComponentName
 import android.content.pm.PackageManager
 import org.junit.Assert.assertEquals
@@ -27,6 +28,7 @@ class AccessibilityComponentControllerTest {
     val context = RuntimeEnvironment.getApplication()
     val packageManager = context.packageManager
     val service = ComponentName(context, OpenClawAccessibilityService::class.java)
+    val screenControl = ComponentName(context, AutoAccessibilityService::class.java)
     val activity = ComponentName(context, AccessibilityDevActivity::class.java)
     val controller = AccessibilityComponentController(context)
 
@@ -38,6 +40,10 @@ class AccessibilityComponentControllerTest {
     )
     assertEquals(
       PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+      packageManager.getComponentEnabledSetting(screenControl),
+    )
+    assertEquals(
+      PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
       packageManager.getComponentEnabledSetting(activity),
     )
 
@@ -46,6 +52,10 @@ class AccessibilityComponentControllerTest {
     assertEquals(
       PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
       packageManager.getComponentEnabledSetting(service),
+    )
+    assertEquals(
+      PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+      packageManager.getComponentEnabledSetting(screenControl),
     )
     assertEquals(
       PackageManager.COMPONENT_ENABLED_STATE_DISABLED,

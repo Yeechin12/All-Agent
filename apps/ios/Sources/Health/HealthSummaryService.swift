@@ -214,6 +214,23 @@ actor HealthSummaryService: HealthSummaryServicing {
         }
     }
 
+    /// Wire keys for sleep stages, matching the `sleepStageMinutes` contract in
+    /// HealthCommands. `asleepUnspecified` keeps the historical "asleep" key.
+    static func sleepStageKey(for value: HKCategoryValueSleepAnalysis) -> String {
+        switch value {
+        case .inBed: "inBed"
+        case .asleepUnspecified: "asleep"
+        case .awake: "awake"
+        case .asleepCore: "asleepCore"
+        case .asleepDeep: "asleepDeep"
+        case .asleepREM: "asleepREM"
+        @unknown default: "unknown\(value.rawValue)"
+        }
+    }
+
+    /// Stage keys that count toward total sleep duration.
+    static let asleepStageKeys: Set<String> = ["asleep", "asleepCore", "asleepDeep", "asleepREM"]
+
     /// The same merge as `mergedDuration`, kept as intervals so per-stage breakdowns can
     /// reuse it without double counting overlapping writes of one stage.
     static func mergedIntervals(
@@ -340,7 +357,7 @@ actor HealthSummaryService: HealthSummaryServicing {
         return statistics?.averageQuantity()?.doubleValue(for: .percent())
     }
 
-    /// Stage raw values ("inBed", "asleep", "awake", "asleepCore", "asleepDeep",
+    /// Stage wire keys ("inBed", "asleep", "awake", "asleepCore", "asleepDeep",
     /// "asleepREM") to merged intervals inside the range. Overlapping writes of the
     /// same stage merge; stages can still overlap each other.
     private func sleepStages(in range: DateInterval) async throws -> [String: [DateInterval]] {
@@ -357,7 +374,7 @@ actor HealthSummaryService: HealthSummaryServicing {
         for sample in samples {
             guard let value = HKCategoryValueSleepAnalysis(rawValue: sample.value) else { continue }
             let interval = DateInterval(start: sample.startDate, end: sample.endDate)
-            stages[value.rawValue, default: []].append(interval)
+            stages[Self.sleepStageKey(for: value), default: []].append(interval)
         }
         return stages.mapValues { intervals in
             Self.mergedIntervals(intervals: intervals, clippedTo: range)
@@ -367,12 +384,10 @@ actor HealthSummaryService: HealthSummaryServicing {
     private func sleepDuration(in range: DateInterval) async throws -> TimeInterval? {
         let stages = try await self.sleepStages(in: range)
         let asleepIntervals = stages.compactMap { stage, intervals -> [DateInterval]? in
-            guard let value = HKCategoryValueSleepAnalysis(rawValue: stage),
-                  HKCategoryValueSleepAnalysis.allAsleepValues.contains(value)
-            else { return nil }
+            guard Self.asleepStageKeys.contains(stage) else { return nil }
             return intervals
         }.flatMap(\.self)
-        let awakeIntervals = stages[HKCategoryValueSleepAnalysis.awake.rawValue] ?? []
+        let awakeIntervals = stages["awake"] ?? []
         // Sleep stages and sources can overlap. Merge intervals so a minute is
         // never counted twice, and subtract awake segments so time awake in
         // bed (often written over a whole-night asleep interval by third-party
