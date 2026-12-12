@@ -1,57 +1,78 @@
 package ai.openclaw.app.screencontrol
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Point
-import android.hardware.display.DisplayManager
-import android.view.Display
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 /**
  * Facade over [AutoAccessibilityService]. Business code depends on this
  * object only; the service binds only after the user enables accessibility
  * in system settings.
+ *
+ * Gesture calls suspend until the system reports completion/cancellation
+ * (with a timeout), so callers never report success for a gesture that was
+ * rejected or cancelled. Callers serialize actions themselves.
  */
 object ScreenControl {
 
     /** True once the user has enabled the accessibility service. */
     fun isReady(): Boolean = AutoAccessibilityService.instance != null
 
-    fun openAccessibilitySettings(context: Context) {
-        context.startActivity(
-            android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-        )
-    }
+    fun isKeyguardLocked(): Boolean =
+        AutoAccessibilityService.instance?.isKeyguardLocked() ?: false
 
-    fun tap(x: Float, y: Float): Boolean {
-        val service = AutoAccessibilityService.instance ?: return false
-        service.tap(x, y)
-        return true
-    }
+    fun foregroundPackage(): String? = AutoAccessibilityService.instance?.foregroundPackage()
 
-    fun longPress(x: Float, y: Float, durationMs: Long = 600): Boolean {
-        val service = AutoAccessibilityService.instance ?: return false
-        service.longPress(x, y, durationMs)
-        return true
-    }
+    fun orientationName(): String =
+        AutoAccessibilityService.instance?.orientationName() ?: "undefined"
 
-    fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 300): Boolean {
+    /** Real screen size (including system bars), matching screenshot coordinates. */
+    fun realScreenSize(): Point? = AutoAccessibilityService.instance?.realScreenSize()
+
+    suspend fun tap(x: Float, y: Float): Boolean =
+        gesture { service, onResult -> service.tap(x, y, onResult = onResult) }
+
+    suspend fun longPress(x: Float, y: Float, durationMs: Long = 600): Boolean =
+        gesture { service, onResult -> service.longPress(x, y, durationMs, onResult) }
+
+    suspend fun swipe(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = 300,
+    ): Boolean =
+        gesture { service, onResult -> service.swipe(x1, y1, x2, y2, durationMs, onResult) }
+
+    private suspend fun gesture(
+        start: (AutoAccessibilityService, (Boolean) -> Unit) -> Unit,
+    ): Boolean {
         val service = AutoAccessibilityService.instance ?: return false
-        service.swipe(x1, y1, x2, y2, durationMs)
-        return true
+        return withTimeoutOrNull(GESTURE_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                start(service) { ok ->
+                    if (cont.isActive) cont.resume(ok)
+                }
+            }
+        } ?: false
     }
 
     fun back(): Boolean = AutoAccessibilityService.instance?.back() ?: false
 
     fun home(): Boolean = AutoAccessibilityService.instance?.home() ?: false
 
-    fun recents(): Boolean = AutoAccessibilityService.instance?.recents() ?: false
+    fun setText(
+        text: String,
+        expectedPackage: String? = null,
+    ): AutoAccessibilityService.SetTextResult =
+        AutoAccessibilityService.instance?.setText(text, expectedPackage)
+            ?: AutoAccessibilityService.SetTextResult.UNAVAILABLE
 
-    fun setText(text: String): Boolean =
-        AutoAccessibilityService.instance?.setText(text) ?: false
-
-    fun clickText(text: String): Boolean =
-        AutoAccessibilityService.instance?.clickText(text) ?: false
+    fun clickTextUnique(text: String): AutoAccessibilityService.ClickTextResult =
+        AutoAccessibilityService.instance?.clickTextUnique(text)
+            ?: AutoAccessibilityService.ClickTextResult.Failed
 
     /**
      * On-demand screenshot through the accessibility service (API 30+;
@@ -62,13 +83,5 @@ object ScreenControl {
             ?: onResult(null)
     }
 
-    /** Real screen size (including system bars), matching screenshot coordinates. */
-    @Suppress("DEPRECATION")
-    fun realScreenSize(context: Context): Point {
-        val manager = context.getSystemService(DisplayManager::class.java)
-        val display: Display = manager.getDisplay(Display.DEFAULT_DISPLAY) ?: return Point()
-        val size = Point()
-        display.getRealSize(size)
-        return size
-    }
+    private const val GESTURE_TIMEOUT_MS = 5_000L
 }

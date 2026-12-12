@@ -9,11 +9,13 @@ title: "HealthKit summaries"
 
 # HealthKit summaries
 
-OpenClaw can request a read-only summary of the current calendar day from a
-connected iPhone or iPad node. The device computes the aggregate on-device and returns
-only steps, sleep duration, average resting heart rate, and workout
-count/duration. Individual HealthKit samples, sources, metadata, clinical
-records, background ingestion, and writes are not supported.
+OpenClaw can request a read-only health summary for today, the current week,
+or the current month from a connected iPhone or iPad node. The device computes
+the aggregate on-device and returns steps, sleep duration and stages, average
+resting heart rate, HRV, blood oxygen, heart-rate zones, workout
+count/duration, and a per-day trend series. Individual HealthKit samples,
+sources, metadata, clinical records, background ingestion, and writes are not
+supported.
 
 This feature is off by default. It requires separate consent on the iOS device and
 authorization on the Gateway.
@@ -78,10 +80,14 @@ command:
 openclaw nodes describe --node "<iOS device name>"
 ```
 
-## Request today's summary
+## Request a summary
 
-Only `today` is supported. It covers local midnight through the request time,
-using the iOS device's current calendar and time zone.
+The `period` parameter accepts `today`, `week`, or `month` and defaults to
+`today` when omitted. `today` covers local midnight through the request time;
+`week` and `month` cover the current calendar week/month up to the request
+time, using the iOS device's current calendar and time zone. The `daily`
+series returns one point per day in the period (a single point for `today`),
+so a month request returns up to roughly 30 days of day-by-day aggregates.
 
 ```bash
 openclaw nodes invoke \
@@ -104,17 +110,23 @@ Agents can call the same command with the `nodes` tool:
 
 The summary payload contains:
 
-| Field                    | Meaning                                       |
-| ------------------------ | --------------------------------------------- |
-| `period`                 | Always `today`                                |
-| `startISO`               | Local start of day, encoded as an ISO instant |
-| `endISO`                 | Request time, encoded as an ISO instant       |
-| `timeZoneIdentifier`     | iOS device time-zone identifier               |
-| `stepCount`              | Rounded cumulative steps                      |
-| `sleepDurationMinutes`   | Deduplicated asleep time, clipped to today    |
-| `restingHeartRateBpm`    | Average resting heart rate                    |
-| `workoutCount`           | Workouts that started today                   |
-| `workoutDurationMinutes` | Total duration of those workouts              |
+| Field                       | Meaning                                                        |
+| --------------------------- | -------------------------------------------------------------- |
+| `period`                    | `today`, `week`, or `month`                                    |
+| `startISO`                  | Period start, encoded as an ISO instant                        |
+| `endISO`                    | Request time, encoded as an ISO instant                        |
+| `timeZoneIdentifier`        | iOS device time-zone identifier                                |
+| `stepCount`                 | Rounded cumulative steps                                       |
+| `sleepDurationMinutes`      | Deduplicated asleep time (awake segments subtracted), clipped to the period |
+| `restingHeartRateBpm`       | Average resting heart rate                                     |
+| `workoutCount`              | Workouts that started in the period                            |
+| `workoutDurationMinutes`    | Total duration of those workouts                               |
+| `hrvMs`                     | Average HRV (SDNN), milliseconds                               |
+| `oxygenSaturationPercent`   | Average blood oxygen (SpO2), percent 0-100                     |
+| `sleepStageMinutes`         | Minutes per stage: `inBed`, `asleep`, `awake`, `asleepCore`, `asleepDeep`, `asleepREM` |
+| `heartRateZoneMinutes`      | Minutes per zone: `rest`, `fatBurn`, `cardio`, `peak`          |
+| `heartRateZoneAnchorSource` | `period` or `recent7Days` (fallback anchor)                    |
+| `daily`                     | Per-day points: `dateISO`, `stepCount`, `sleepDurationMinutes`, `restingHeartRateBpm`, `hrvMs` |
 
 Metric fields are optional and are omitted when HealthKit returns no readable
 value. Sleep stages and overlapping sources are merged before duration is
@@ -165,10 +177,10 @@ Open Apple's Health app and confirm that data exists for today. Review
 OpenClaw's access in Apple's Health settings, but do not treat an empty result
 as proof that access was denied: HealthKit intentionally hides that distinction.
 
-### Older ranges fail
+### Older ranges
 
-The command accepts only `{"period":"today"}`. Multi-day and historical
-summaries are not supported.
+Only the current day, week, and month are supported. Arbitrary historical
+ranges are not; `week`/`month` always end at the request time.
 
 ## Related
 

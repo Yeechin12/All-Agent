@@ -49,6 +49,22 @@ const COMPUTER_COMMANDS = ["computer.act"];
 // action tool adds its own model-visible confirmation contract for mutations.
 const MOBILE_UI_COMMANDS = ["mobile.ui.observe", "mobile.ui.act"];
 
+// Android screen control (screen-control plugin): full-screen capture plus
+// accessibility touch actions. Dangerous and explicit-allow only, like
+// camera.snap / screen.record. The plugin adds per-action approval on top;
+// when the plugin is missing, node-invoke-plugin-policy fails closed for
+// these instead of dispatching straight to the phone.
+export const SCREEN_CONTROL_DANGEROUS_COMMANDS = [
+  "mobile.screen.capture",
+  "mobile.ui.tap",
+  "mobile.ui.longPress",
+  "mobile.ui.swipe",
+  "mobile.ui.setText",
+  "mobile.ui.clickText",
+  "mobile.ui.back",
+  "mobile.ui.home",
+];
+
 const ANDROID_DEVICE_COMMANDS = [
   ...MOBILE_NODE_COMMANDS.device,
   "device.permissions",
@@ -95,6 +111,7 @@ const DESKTOP_COMMANDS = [...SYSTEM_COMMANDS, ...DESKTOP_SCREEN_COMMANDS, ...COM
 export const DEFAULT_DANGEROUS_NODE_COMMANDS = [
   ...CAMERA_DANGEROUS_COMMANDS,
   ...SCREEN_DANGEROUS_COMMANDS,
+  ...SCREEN_CONTROL_DANGEROUS_COMMANDS,
   "contacts.add",
   "calendar.add",
   "reminders.add",
@@ -458,6 +475,8 @@ const CAPABILITY_COMMAND_FAMILIES: ReadonlyMap<string, ReadonlySet<string>> = ne
   ["computer", new Set(COMPUTER_COMMANDS)],
   ["location", new Set(MOBILE_NODE_COMMANDS.location)],
   ["screen", new Set([...DESKTOP_SCREEN_COMMANDS, ...SCREEN_DANGEROUS_COMMANDS])],
+  ["mobileUI", new Set(MOBILE_UI_COMMANDS)],
+  ["screenControl", new Set(SCREEN_CONTROL_DANGEROUS_COMMANDS)],
 ]);
 
 /** Drops capabilities whose commands policy withheld without admitting a sibling. */

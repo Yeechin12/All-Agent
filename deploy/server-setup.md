@@ -19,7 +19,7 @@ cp .env.example .env
 编辑 `.env`，至少设置：
 
 ```
-OPENCLAW_GATEWAY_BIND=lan          # 局域网/tailnet 绑定（只走 Tailscale 时也可 loopback + 改 compose 绑 tailnet IP，见第 5 节）
+OPENCLAW_GATEWAY_BIND=lan          # Docker 场景保持 lan；暴露面由 compose 端口绑定控制（见第 5 节），改 loopback 会连不上
 OPENCLAW_TZ=Asia/Shanghai          # 你的时区
 ```
 
@@ -47,7 +47,7 @@ bash scripts/docker/setup.sh
 ```bash
 docker compose ps                  # gateway 应为 healthy
 curl -s http://127.0.0.1:18789/     # 本机应返回 200/401 之类（非 000）
-openclaw gateway status             # 或 docker compose exec openclaw-cli openclaw status
+docker compose exec openclaw-cli openclaw status   # 宿主机一般没装 openclaw CLI，走容器里查
 ```
 
 ## 5. 网络（客户端怎么连）
@@ -68,6 +68,8 @@ Android/macOS App 内有对应配置页。
 注意自带 `docker-compose.yml` 默认把 18789 只绑在 `127.0.0.1`（防公网
 裸暴露）。走 Tailscale 时，要把 compose 里 18789 那行的 `127.0.0.1`
 改成本机 Tailscale IP 再 `docker compose up -d`，否则客户端连不上。
+容器内的 `OPENCLAW_GATEWAY_BIND` 保持 `lan` 不要改 `loopback`——Docker
+把端口转发到容器 IP，进程只绑容器内 loopback 时转发进来的连接没人接。
 Bridge 18790 与 MSTeams 3978 默认不发布，需要时按 compose 里注释打开。
 
 不用 Tailscale 的替代：WireGuard / ZeroTier，或仅在家用 LAN 内使用

@@ -362,6 +362,40 @@ class NotificationsHandlerTest {
     assertFalse(actionRequiresClearableNotification(NotificationActionKind.Reply))
   }
 
+  @Test
+  fun notificationsListHiddenDuringQuietHours() =
+    runTest {
+      val provider =
+        FakeNotificationsStateProvider(
+          DeviceNotificationSnapshot(
+            enabled = true,
+            connected = true,
+            notifications = listOf(sampleEntry("n1")),
+          ),
+        )
+      provider.policy = provider.policy.copy(quietHoursEnabled = true)
+      // 23:30 UTC inside the 22:00-07:00 window; handler clock is injected
+      // via the provider default timezone-agnostic instant below.
+      val handler = provider.handler(appContext(), nowEpochMs = { quietInstantMs() })
+
+      val result = handler.handleNotificationsList(null)
+
+      assertTrue(result.ok)
+      val payload = parsePayload(result)
+      assertTrue(payload.getValue("quietHours").jsonPrimitive.boolean)
+      assertEquals(0, payload.getValue("count").jsonPrimitive.int)
+    }
+
+  private fun quietInstantMs(): Long {
+    // Find an instant that is 23:30 in the device default zone.
+    val zone = java.time.ZoneId.systemDefault()
+    return java.time.LocalDateTime
+      .of(2024, 1, 6, 23, 30)
+      .atZone(zone)
+      .toInstant()
+      .toEpochMilli()
+  }
+
   private fun parsePayload(result: InvokeResult): JsonObject {
     val payloadJson = result.payloadJson ?: error("expected payload")
     return Json.parseToJsonElement(payloadJson).jsonObject
@@ -405,7 +439,10 @@ private class FakeNotificationsStateProvider(
   var actionResult: NotificationActionResult = NotificationActionResult(ok = true)
   var lastAction: NotificationActionRequest? = null
 
-  fun handler(context: Context): NotificationsHandler =
+  fun handler(
+    context: Context,
+    nowEpochMs: () -> Long = System::currentTimeMillis,
+  ): NotificationsHandler =
     NotificationsHandler(
       appContext = context,
       readSnapshot = { snapshot },
@@ -416,5 +453,6 @@ private class FakeNotificationsStateProvider(
         actionResult
       },
       readPolicy = { policy },
+      nowEpochMs = nowEpochMs,
     )
 }

@@ -10,6 +10,7 @@ import {
   DEFAULT_DANGEROUS_NODE_COMMANDS,
   IOS_WATCH_RELAY_COMMANDS,
   PLATFORM_DEFAULTS,
+  SCREEN_CONTROL_DANGEROUS_COMMANDS,
   TALK_PTT_COMMANDS,
 } from "./node-command-policy.js";
 
@@ -22,6 +23,11 @@ const BUILT_IN_NODE_COMMANDS = new Set<string>([
   ...TALK_PTT_COMMANDS,
   ...IOS_WATCH_RELAY_COMMANDS,
 ]);
+// Screen-control commands are core-registered as dangerous for fail-closed
+// policy, but they remain a plugin surface for legacy nodes.
+for (const command of SCREEN_CONTROL_DANGEROUS_COMMANDS) {
+  BUILT_IN_NODE_COMMANDS.delete(command);
+}
 
 const LEGACY_NODE_HOST_DESKTOP_METADATA: Readonly<
   Record<string, { platform: string; deviceFamily: string }>

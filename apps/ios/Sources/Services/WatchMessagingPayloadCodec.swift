@@ -304,7 +304,10 @@ enum WatchMessagingPayloadCodec {
             else {
                 return nil
             }
-            let commandId = (payload["commandId"] as? String)?.trimmedNonEmpty ?? UUID().uuidString
+            // An invented ID defeats dedupe; shipped builds always stamp one.
+            guard let commandId = (payload["commandId"] as? String)?.trimmedNonEmpty else {
+                return nil
+            }
             let sessionKey = (payload["sessionKey"] as? String)?.trimmedNonEmpty
             let gatewayStableID = GatewayStableIdentifier.exact(payload["gatewayStableID"] as? String)
             let text = (payload["text"] as? String)?.trimmedNonEmpty

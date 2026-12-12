@@ -10,7 +10,8 @@ export const SCREEN_CAPTURE_TOOL_DESCRIPTOR: ScreenCaptureToolDescriptor = {
   name: "screen_capture",
   description:
     "Capture the screen of a paired Android phone (screen-control node) and return it as an image you can see. " +
-    "Use this before mobile.ui.tap / mobile.ui.swipe / mobile.ui.setText so you act on what is actually on screen. " +
+    "Use this before mobile.ui.tap / mobile.ui.swipe / mobile.ui.setText / mobile.ui.clickText so you act on what is actually on screen. " +
+    "Prefer mobile.ui.clickText for labeled buttons (unique match only). Pass the foreground package from the result as expectedPackage on actions so the phone refuses if the app changed. " +
     "The result states the image size, the phone's real screen size, and the scale between them: tap/swipe coordinates are real screen pixels, so multiply a point in the image by the scale. " +
     "Requires the phone's in-app accessibility switch on, the screen-control accessibility service enabled in Android settings, and 'mobile.screen.capture' allowed in gateway.nodes.commands.allow.",
   parameters: {

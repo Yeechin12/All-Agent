@@ -5,6 +5,7 @@ import ai.openclaw.app.NotificationPackageFilterMode
 import ai.openclaw.app.SecurePrefs
 import ai.openclaw.app.allowsNotificationAction
 import ai.openclaw.app.allowsPackage
+import ai.openclaw.app.isWithinQuietHours
 import ai.openclaw.app.gateway.InvokeResult
 import ai.openclaw.app.nonBlankString
 import android.content.Context
@@ -29,6 +30,7 @@ class NotificationsHandler internal constructor(
   private val readPolicy: () -> NotificationForwardingPolicy = {
     SecurePrefs(appContext).getNotificationForwardingPolicy(appPackageName = appContext.packageName)
   },
+  private val nowEpochMs: () -> Long = System::currentTimeMillis,
 ) {
   /**
    * Lists notifications the forwarding policy allows the gateway to see.
@@ -38,13 +40,18 @@ class NotificationsHandler internal constructor(
   suspend fun handleNotificationsList(_paramsJson: String?): InvokeResult {
     val snapshot = readSnapshotWithRebind()
     val policy = readPolicy()
+    // Quiet hours bind the pull path too: what push defers, list must not
+    // reveal early. The marker lets the agent tell "quiet" from "none".
+    val inQuietHours = policy.enabled && policy.isWithinQuietHours(nowEpochMs = nowEpochMs())
     val visible =
-      if (policy.enabled) {
+      if (policy.enabled && !inQuietHours) {
         snapshot.notifications.filter { policy.allowsPackage(it.packageName) }
       } else {
         emptyList()
       }
-    return InvokeResult.ok(snapshotPayloadJson(snapshot, visible, forwardingEnabled = policy.enabled))
+    return InvokeResult.ok(
+      snapshotPayloadJson(snapshot, visible, forwardingEnabled = policy.enabled, quietHours = inQuietHours),
+    )
   }
 
   suspend fun handleNotificationsActions(paramsJson: String?): InvokeResult {
@@ -133,11 +140,13 @@ class NotificationsHandler internal constructor(
     snapshot: DeviceNotificationSnapshot,
     visible: List<DeviceNotificationEntry>,
     forwardingEnabled: Boolean,
+    quietHours: Boolean = false,
   ): String =
     buildJsonObject {
       put("enabled", JsonPrimitive(snapshot.enabled))
       put("connected", JsonPrimitive(snapshot.connected))
       put("forwardingEnabled", JsonPrimitive(forwardingEnabled))
+      put("quietHours", JsonPrimitive(quietHours))
       put("count", JsonPrimitive(visible.size))
       put("notifications", JsonArray(visible.map { it.toJsonObject() }))
     }.toString()

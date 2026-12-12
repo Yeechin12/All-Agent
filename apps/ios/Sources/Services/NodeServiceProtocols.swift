@@ -145,7 +145,16 @@ struct WatchAppCommandAdmissionGate {
     /// trusted as fresh; paired-device clock skew is normally seconds.
     static let maxFutureSkewMs: Int64 = 60_000
 
-    private var recentCommandIDs: [String] = []
+    private var recentCommandIDs: [String]
+    private let defaults: UserDefaults?
+    private static let persistedIDsKey = "watch.appCommand.recentIDs.v1"
+
+    init(defaults: UserDefaults? = .standard) {
+        self.defaults = defaults
+        // Dedupe must survive relaunch: a queued stopTalk/startTalk copy can
+        // be redelivered after the phone app restarts.
+        self.recentCommandIDs = defaults?.stringArray(forKey: Self.persistedIDsKey) ?? []
+    }
 
     static func ttlMs(for command: OpenClawWatchAppCommand) -> Int64? {
         switch command {
@@ -177,6 +186,7 @@ struct WatchAppCommandAdmissionGate {
             self.recentCommandIDs.removeFirst(
                 self.recentCommandIDs.count - Self.maxRecentCommandIDs)
         }
+        self.defaults?.set(self.recentCommandIDs, forKey: Self.persistedIDsKey)
         return .admit
     }
 }

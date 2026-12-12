@@ -418,6 +418,38 @@ class NotificationNodeEventOutboxTest {
       }
     }
 
+  @Test
+  fun deferredEventsAgeFromDeferralEndNotPostTime() =
+    runBlocking {
+      val delivered = Channel<String>(Channel.UNLIMITED)
+      val quietEnd = 10_000_000L
+      val now = quietEnd + 60_000L // one minute after quiet hours end
+      val outbox =
+        NotificationNodeEventOutbox(
+          nowEpochMs = { now },
+          maxAgeMs = 15L * 60L * 1000L,
+          deferralEndMs = { quietEnd },
+        ) { pending ->
+          delivered.send(pending.payloadJson.orEmpty())
+          NodeEventSendOutcome.COMPLETED
+        }
+      val deliveryJob = launch { outbox.deliver() }
+      try {
+        // Posted 8 hours ago during quiet hours: not expired.
+        outbox.enqueue(
+          notificationEvent(
+            """{"key":"quiet","postTimeMs":${quietEnd - 8L * 60L * 60L * 1000L}}""",
+          ),
+        )
+        assertEquals(
+          """{"key":"quiet","postTimeMs":${quietEnd - 8L * 60L * 60L * 1000L}}""",
+          withTimeout(1_000) { delivered.receive() },
+        )
+      } finally {
+        deliveryJob.cancelAndJoin()
+      }
+    }
+
   private fun notificationEvent(payload: String) =
     PendingNotificationNodeEvent(
       event = "notifications.changed",

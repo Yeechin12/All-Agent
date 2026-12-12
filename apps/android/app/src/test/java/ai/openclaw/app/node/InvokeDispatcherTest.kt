@@ -176,7 +176,17 @@ class InvokeDispatcherTest {
     runTest {
       var enabled = false
       val dispatcher = newInvokeDispatcher(screenControlAvailable = { enabled })
-      val commands = listOf("mobile.screen.capture", "mobile.ui.tap", "mobile.ui.swipe", "mobile.ui.setText")
+      val commands =
+        listOf(
+          "mobile.screen.capture",
+          "mobile.ui.tap",
+          "mobile.ui.longPress",
+          "mobile.ui.swipe",
+          "mobile.ui.setText",
+          "mobile.ui.clickText",
+          "mobile.ui.back",
+          "mobile.ui.home",
+        )
 
       for (command in commands) {
         assertFalse(dispatcher.buildInvokeCommands().contains(command))
@@ -184,12 +194,15 @@ class InvokeDispatcherTest {
         assertEquals("SCREEN_CONTROL_UNAVAILABLE", result.error?.code)
       }
       assertFalse(dispatcher.buildCapabilities().contains("mobileUI"))
+      assertFalse(dispatcher.buildCapabilities().contains("screenControl"))
 
       enabled = true
       for (command in commands) {
         assertTrue(dispatcher.buildInvokeCommands().contains(command))
       }
-      assertTrue(dispatcher.buildCapabilities().contains("mobileUI"))
+      // Screen control advertises its own capability, not mobileUI.
+      assertTrue(dispatcher.buildCapabilities().contains("screenControl"))
+      assertFalse(dispatcher.buildCapabilities().contains("mobileUI"))
     }
 
   @Test
@@ -353,7 +366,7 @@ internal fun newInvokeDispatcher(
   motionActivityAvailable: Boolean = false,
   motionPedometerAvailable: Boolean = false,
   mobileUiAvailable: Boolean = false,
-  screenControlHandler: ScreenControlHandler = ScreenControlHandler(RuntimeEnvironment.getApplication()),
+  screenControlHandler: ScreenControlHandler = ScreenControlHandler(),
   screenControlAvailable: () -> Boolean = { false },
   notificationsAvailable: Boolean = true,
   talkHandler: TalkHandler = InvokeDispatcherFakeTalkHandler(),

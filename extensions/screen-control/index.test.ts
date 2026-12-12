@@ -20,13 +20,14 @@ it("registers the screen_capture tool", () => {
 
 beforeEach(() => vi.resetAllMocks());
 
-it("registers capture as a safe node command", () => {
+it("registers capture as a dangerous node command", () => {
   const policies = register();
   const capture = policies.find((policy) =>
     policy.commands.includes("mobile.screen.capture"),
   );
   expect(capture).toBeDefined();
-  expect(capture?.dangerous).toBeFalsy();
+  // Full-screen view: same grading as screen.record / camera.snap.
+  expect(capture?.dangerous).toBe(true);
 });
 
 it("registers touch actions as dangerous node commands", () => {
@@ -37,7 +38,15 @@ it("registers touch actions as dangerous node commands", () => {
   expect(actions).toBeDefined();
   expect(actions?.dangerous).toBe(true);
   expect(actions?.commands).toEqual(
-    expect.arrayContaining(["mobile.ui.tap", "mobile.ui.swipe", "mobile.ui.setText"]),
+    expect.arrayContaining([
+      "mobile.ui.tap",
+      "mobile.ui.longPress",
+      "mobile.ui.swipe",
+      "mobile.ui.setText",
+      "mobile.ui.clickText",
+      "mobile.ui.back",
+      "mobile.ui.home",
+    ]),
   );
 });
 
@@ -114,4 +123,19 @@ it("fails closed when no operator answers the approval prompt", async () => {
   } as never);
   expect(result).toMatchObject({ ok: false, code: "APPROVAL_UNAVAILABLE" });
   expect(invokeNode).not.toHaveBeenCalled();
+});
+
+it("describes clickText and expectedPackage in the approval prompt", async () => {
+  const invokeNode = vi.fn().mockResolvedValue({ ok: true });
+  const request = vi.fn().mockResolvedValue({ decision: "allow-once" });
+  await actionPolicy()?.handle({
+    command: "mobile.ui.clickText",
+    params: { text: "发送", expectedPackage: "com.tencent.mm" },
+    nodeId: "phone-1",
+    approvals: { request },
+    invokeNode,
+  } as never);
+  expect(request.mock.calls[0]?.[0]?.title).toContain('Click the control labeled "发送"');
+  expect(request.mock.calls[0]?.[0]?.title).toContain("com.tencent.mm");
+  expect(invokeNode).toHaveBeenCalledTimes(1);
 });

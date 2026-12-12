@@ -36,7 +36,7 @@ bash scripts/docker/setup.sh          # 构建镜像 + 起 gateway 容器
 | 变量 | 说明 |
 |---|---|
 | `OPENCLAW_GATEWAY_TOKEN` | 鉴权 token，`setup.sh` 自动生成并写入 `.env`（已有则复用）；绑定非 loopback 时必填 |
-| `OPENCLAW_GATEWAY_BIND` | `lan`（局域网）或 `loopback`（仅本机，配合 Tailscale） |
+| `OPENCLAW_GATEWAY_BIND` | Docker 部署保持 `lan`（见下方网络说明）；`loopback` 只适用于非 Docker 的本机直跑 |
 | `OPENCLAW_TZ` | 容器时区 |
 | `OPENCLAW_SANDBOX` | agent 执行沙箱开关（1 开启，需 Docker CLI） |
 
@@ -51,6 +51,11 @@ bash scripts/docker/setup.sh          # 构建镜像 + 起 gateway 容器
 走 Tailscale 时，把 compose 里 18789 那行的 `127.0.0.1` 改成本机 Tailscale IP
 （`tailscale ip -4` 查到的 `100.x.x.x`），客户端填这个 IP + 18789；
 走局域网则改成局域网 IP。不要改成 `0.0.0.0` 裸暴露公网——那样只剩 token 一道防线。
+
+注意：Docker 场景下容器内的 `OPENCLAW_GATEWAY_BIND` 要保持 `lan`。端口是
+Docker 转发到容器 IP 的，进程若只绑容器内的 loopback，转发进来的连接没人
+接，客户端直接连不上。暴露面由 compose 的 host 侧端口绑定控制（绑
+`127.0.0.1`、tailnet IP 或局域网 IP），不要靠改容器内 bind 来收紧。
 
 ## 二、客户端配对
 
@@ -79,7 +84,7 @@ openclaw nodes approve <nodeRequestId>
 openclaw nodes status
 ```
 
-另外，screen-control 的四个命令不在默认放行名单里，还要在 Gateway 配置
+另外，screen-control 的八个命令不在默认放行名单里，还要在 Gateway 配置
 （`~/.openclaw/openclaw.json`）里显式 allow，之后重启 Gateway 生效：
 
 ```json5
@@ -90,8 +95,12 @@ openclaw nodes status
         allow: [
           "mobile.screen.capture",
           "mobile.ui.tap",
+          "mobile.ui.longPress",
           "mobile.ui.swipe",
           "mobile.ui.setText",
+          "mobile.ui.clickText",
+          "mobile.ui.back",
+          "mobile.ui.home",
         ],
       },
     },
@@ -99,8 +108,12 @@ openclaw nodes status
 }
 ```
 
-注意 allow 只是「允许这类命令被调用」；tap/swipe/setText 每次执行前仍会
-弹逐次审批，截图则靠手机端开关控制。
+注意 allow 只是「允许这类命令被调用」；tap/longPress/swipe/setText/
+clickText/back/home 每次执行前仍会弹逐次审批，截图与触控命令同为
+dangerous 分级（显式 allow 才可用），并靠手机端开关控制。逐次审批与
+dangerous 分级都由 screen-control 插件提供：**禁用或卸载插件后不要保留
+这份 allow 名单**，否则命令可能绕过审批直通手机；停用时请同时从 allow
+里移除这八个命令。
 ## 三、魔改指引
 
 常见定制点与对应位置：
@@ -109,7 +122,7 @@ openclaw nodes status
 |---|---|
 | 品牌名/图标 | `apps/*/Resources`、`apps/android/app/src/main/res`、`apps/ios/Assets.xcassets` |
 | 保留哪些聊天渠道 | `src/channels/`（删掉不用的渠道包减小体积） |
-| 系统提示词/人格 | `docs/reference/templates/Soul.md` 等模板 + 配置 |
+| 系统提示词/人格 | `docs/reference/templates/SOUL.md` 等模板 + 配置 |
 | 工具集裁剪 | `src/agents/tools/`、`packages/plugin-sdk` |
 | Gateway 默认配置 | `openclaw.json` 模板 / `OPENCLAW_*` 环境变量 |
 | watchOS 行为 | `apps/ios/WatchApp/Sources/`（参照 `apps/android/wear/BEHAVIOR.md` 契约） |
@@ -125,23 +138,8 @@ pnpm install            # 依赖（首次）
 pnpm build              # 构建 gateway dist
 pnpm gateway:dev         # 本地起 gateway（跳过渠道）
 pnpm android:install:third-party  # Android debug 安装（third-party flavor，含屏幕控制）
-pnpm ios:build          # iOS/watchOS（需完整 Xcode，本机当前仅 CLT）
+pnpm ios:build          # iOS/watchOS（需完整 Xcode；本机已装 Xcode 26.6）
 ```
 
-注意：iOS/watchOS 构建需要完整 Xcode（`xcode-select` 切到 Xcode 而非 CLT），
-本机目前只有 Command Line Tools，iOS/watchOS 构建需在装好 Xcode 的机器上执行。
-
-### 本机（Hackintosh）Gradle 架构探测修复记录
-
-本机为 AMD Hackintosh（`uname -m` = x86_64），Gradle 9.8.2 的原生平台库
-（`native-platform-0.22-milestone-29.jar` 里的 `MutableSystemInfo`）把
-`sysctl machdep.cpu.brand_string`（CPU 品牌串 "AMD Ryzen ..."）当作「内核架构名」，
-不在 `amd64/x86_64/arm64` 映射表内 → Android 构建直接失败：
-`Cannot determine architecture from kernel architecture name 'AMD Ryzen ...'`。
-
-修复方式（已完成，作用于 `~/.gradle/wrapper/dists/gradle-9.8.2-bin/*/lib/` 下的
-native-platform jar）：重编译 `MutableSystemInfo`，在 `getArchitectureName()`
-的 Darwin 分支补了回退——Darwin + 非 Apple/Intel 品牌串 → `x86_64`。
-源码存于 `/tmp/rg-classes/src/...`（临时目录，重装 Gradle 版本后需重新应用；
-升级 Gradle wrapper 版本时此补丁需重做，查找方式：解压
-`native-platform-*.jar` → `javap -p` 看 `getArchitectureName` → 同法重编译替换）。
+注意：iOS/watchOS 构建需要完整 Xcode（`xcode-select` 切到 Xcode 而非 CLT）。
+本机已装 Xcode 26.6（与 PROGRESS.md 一致），真实 xcodebuild 验证待跑。

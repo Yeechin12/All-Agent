@@ -62,9 +62,9 @@ enum IOSDeviceSettingsConsent: Equatable {
             zones, and workouts from Apple Health only when a summary is requested. A summary can \
             cover up to the last 30 days as day-by-day trends and includes this device's time zone \
             identifier. Your agent can request summaries on its own, including on a schedule, \
-            without asking each time. Only the aggregate leaves this device through OpenClaw to \
-            your configured AI provider; raw samples stay on this device and results may remain \
-            in chat history.
+            without asking each time. Only these day-by-day aggregates leave this device through \
+            OpenClaw to your configured AI provider; raw samples stay on this device and results \
+            may remain in chat history.
             """)
         case .locationAlways:
             String(localized: "OpenClaw can request this device's location even when the app isn’t in use.")
@@ -84,7 +84,9 @@ enum IOSDeviceSettingsConsent: Equatable {
         Shares steps, sleep stages, resting heart rate, HRV, blood oxygen, heart rate zones and \
         workouts with your agent as day-by-day trends for up to the last 30 days, with this \
         device's time zone identifier. Your agent can request summaries on its own, including on \
-        a schedule; aggregates go to your configured AI provider and may remain in chat history.
+        a schedule, without asking each time; only these day-by-day aggregates go to your \
+        configured AI provider, raw samples do not leave this device, and results may remain in \
+        chat history.
         """)
     }
 }
@@ -105,6 +107,19 @@ final class IOSDeviceSettingsConsentPresenter {
         return !presenter.isBeingDismissed && !presenter.isBeingPresented && !presenter.isMovingFromParent
     }
 
+    /// Whether `confirm` could actually show a prompt right now. Callers that
+    /// must distinguish "user declined" from "prompt could not be shown"
+    /// (the web bridge) check this first and surface an explicit error.
+    func canConfirm(from anchor: UIView?) -> Bool {
+        guard self.alert == nil, var presenter = anchor?.window?.rootViewController else {
+            return false
+        }
+        while let presented = presenter.presentedViewController {
+            presenter = presented
+        }
+        return Self.canPresent(from: presenter)
+    }
+
     func confirm(
         _ consent: IOSDeviceSettingsConsent,
         source: IOSDeviceSettingsConsentSource = .thisDevice,
@@ -123,12 +138,20 @@ final class IOSDeviceSettingsConsentPresenter {
             message: consent.detail(source: source),
             preferredStyle: .alert)
         let cancel = UIAlertAction(title: String(localized: "Cancel"), style: .cancel) { [weak self, weak alert] _ in
-            guard let self, self.alert === alert else { return }
+            // An alert retired by the watchdog may still surface; its buttons
+            // must at least dismiss it instead of doing nothing.
+            guard let self, self.alert === alert else {
+                alert?.dismiss(animated: false)
+                return
+            }
             self.complete(false)
         }
         alert.addAction(cancel)
         alert.addAction(UIAlertAction(title: String(localized: "Allow"), style: .default) { [weak self, weak alert] _ in
-            guard let self, self.alert === alert else { return }
+            guard let self, self.alert === alert else {
+                alert?.dismiss(animated: false)
+                return
+            }
             self.complete(true)
         })
         alert.preferredAction = cancel
@@ -149,6 +172,20 @@ final class IOSDeviceSettingsConsentPresenter {
                     // Presentation finished without attaching: fail closed
                     // instead of waiting for a tap that can never arrive.
                     if alert.presentingViewController == nil { self.complete(false) }
+                }
+                // UIKit can also fail presentation silently without ever
+                // calling the completion handler, which would strand the
+                // caller (and the serialized settings queue) forever. If the
+                // alert still has no presenter after the transition window,
+                // fail closed; a late-surfacing alert dismisses via its
+                // actions above.
+                Task { @MainActor [weak self, weak alert] in
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, let alert, self.alert === alert,
+                          alert.presentingViewController == nil
+                    else { return }
+                    alert.dismiss(animated: false)
+                    self.complete(false)
                 }
             }
         } onCancel: { [weak self] in
