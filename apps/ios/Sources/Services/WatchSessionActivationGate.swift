@@ -189,6 +189,17 @@ final class WatchSessionActivationGate: @unchecked Sendable {
         self.finish(result, generation: nil)
     }
 
+    /// The session went inactive after a successful activation (paired Watch
+    /// switched). Drop the stale success so the next send reactivates
+    /// instead of failing forever against a dead session.
+    func markInactive() {
+        self.lock.withLock {
+            if case let .completed(result) = self.state, case .success = result {
+                self.state = .idle
+            }
+        }
+    }
+
     func reset() {
         let waiters: [Waiter] = self.lock.withLock {
             self.state = .idle

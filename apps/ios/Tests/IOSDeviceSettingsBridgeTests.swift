@@ -331,8 +331,23 @@ struct IOSDeviceSettingsBridgeTests {
 
     @Test func `web changes require the foreground so prompts never start in the background`() {
         #expect(IOSDeviceSettingsBridge.requiresForeground(.set(.healthSummaryEnabled, .boolean(true))))
+        #expect(IOSDeviceSettingsBridge.requiresForeground(.set(.cameraEnabled, .boolean(true))))
         #expect(IOSDeviceSettingsBridge.requiresForeground(.requestPermission(.camera)))
+        #expect(IOSDeviceSettingsBridge.requiresForeground(.set(.locationMode, .string("always"))))
+        #expect(IOSDeviceSettingsBridge.requiresForeground(.set(.locationMode, .string("whileUsing"))))
         #expect(!IOSDeviceSettingsBridge.requiresForeground(.status))
+    }
+
+    @Test func `web revocations stay possible from the background`() {
+        // Withdrawing access starts no prompt and must never be blocked by
+        // the app being backgrounded.
+        #expect(!IOSDeviceSettingsBridge.requiresForeground(.set(.healthSummaryEnabled, .boolean(false))))
+        #expect(!IOSDeviceSettingsBridge.requiresForeground(.set(.cameraEnabled, .boolean(false))))
+        #expect(!IOSDeviceSettingsBridge.requiresForeground(.set(.wakeEnabled, .boolean(false))))
+        #expect(!IOSDeviceSettingsBridge.requiresForeground(.set(.notificationsEnabled, .boolean(false))))
+        #expect(!IOSDeviceSettingsBridge.requiresForeground(.set(.locationMode, .string("off"))))
+        // Non-capability values need no prompt either.
+        #expect(!IOSDeviceSettingsBridge.requiresForeground(.set(.appearance, .string("dark"))))
     }
 
     @Test func `consent presenter fails closed instead of hanging without a presenter`() async {

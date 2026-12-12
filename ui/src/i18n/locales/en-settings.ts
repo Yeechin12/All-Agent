@@ -1599,7 +1599,7 @@ const enSettings = {
       keepAwakeComputerHint:
         "Prevent idle sleep while OpenClaw is running. Manual sleep and locking remain available.",
       healthSummary: "Health summaries",
-      healthSummaryHint: "Allow the agent to request a health summary from this device.",
+      healthSummaryHint: "Allow the agent to request health summaries from this device on its own, including on a schedule and without asking each time, covering up to the last 30 days as day-by-day trends with this device's time zone; only aggregates leave this device.",
       device: "Device",
       panels: {
         diagnostics: "Diagnostics",

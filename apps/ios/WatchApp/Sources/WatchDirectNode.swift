@@ -137,28 +137,33 @@ final class WatchDirectNode {
         self.refreshVoiceConnection()
     }
 
-    func configure(setupCode: String, sentAtMs: Int64) {
+    /// Returns nil on acceptance, or a machine-readable rejection reason
+    /// so the phone's setup ACK reflects what actually happened.
+    @discardableResult
+    func configure(setupCode: String, sentAtMs: Int64) -> String? {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let oldestAcceptedMs = nowMs - Self.maximumSetupAgeMs
         let newestAcceptedMs = nowMs + Self.maximumSetupClockSkewMs
         guard (oldestAcceptedMs...newestAcceptedMs).contains(sentAtMs) else {
             self.statusText = String(
                 localized: "Ignored an expired direct connection setup. Send setup again from iPhone.")
-            return
+            return "setup_expired"
         }
         let newestInstalledSetupMs = configuration?.setupSentAtMs ?? 0
-        guard sentAtMs > max(Self.lastAcceptedSetupSentAtMs(), newestInstalledSetupMs) else { return }
+        guard sentAtMs > max(Self.lastAcceptedSetupSentAtMs(), newestInstalledSetupMs) else {
+            return "setup_stale"
+        }
         guard let link = GatewayConnectDeepLink.fromSetupCode(setupCode),
               let configuration = WatchGatewayConfiguration(setupLink: link, sentAtMs: sentAtMs)
         else {
             self.statusText = String(
                 localized: "Direct mode requires a trusted HTTPS Gateway endpoint.")
-            return
+            return "setup_untrusted_endpoint"
         }
         let previousConfiguration = self.configuration
         guard Self.saveConfiguration(configuration) else {
             self.statusText = String(localized: "Could not save direct connection securely.")
-            return
+            return "setup_save_failed"
         }
         if let identity = DeviceIdentityStore.loadOrCreatePersisted(profile: .primary) {
             if let previousConfiguration,
@@ -180,6 +185,7 @@ final class WatchDirectNode {
         self.endpointText = configuration.endpointText
         self.statusText = String(localized: "Setup received. Connecting…")
         self.setEnabled(true)
+        return nil
     }
 
     func setEnabled(_ enabled: Bool) {

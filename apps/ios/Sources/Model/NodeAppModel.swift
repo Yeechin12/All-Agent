@@ -2860,7 +2860,16 @@ final class NodeAppModel {
     }
 
     private func handleHealthInvoke(_ req: BridgeInvokeRequest) async throws -> BridgeInvokeResponse {
-        guard let params = try? Self.decodeParams(OpenClawHealthSummaryParams.self, from: req.paramsJSON) else {
+        // No params at all means the default period (today), matching {}
+        // decoding; only a present-but-invalid period is INVALID_REQUEST.
+        let params: OpenClawHealthSummaryParams
+        if req.paramsJSON == nil {
+            params = OpenClawHealthSummaryParams()
+        } else if let decoded = try? Self.decodeParams(
+            OpenClawHealthSummaryParams.self, from: req.paramsJSON)
+        {
+            params = decoded
+        } else {
             return Self.failedInvokeResponse(
                 req,
                 code: .invalidRequest,
@@ -5902,8 +5911,9 @@ extension NodeAppModel {
         UserDefaults.standard.set(data, forKey: Self.watchExecApprovalBridgeStateKey)
         if synchronize {
             // Admission custody must survive suspension/kill right after the
-            // ACK, so force the defaults write out before returning.
-            UserDefaults.standard.synchronize()
+            // ACK, so force the defaults write out before returning; a failed
+            // synchronize means custody is not durable, so refuse admission.
+            return UserDefaults.standard.synchronize()
         }
         return true
     }
@@ -6127,6 +6137,16 @@ extension NodeAppModel {
             risk: nil)
     }
 
+    /// Callers must look at the send result: neither delivered nor queued
+    /// means the Watch never got it, which used to pass silently.
+    private func logWatchSendResult(_ result: WatchNotificationSendResult, context: String) {
+        if !result.deliveredImmediately, !result.queuedForDelivery {
+            GatewayDiagnostics.log("watch send not delivered context=\(context)")
+            self.watchExecApprovalLogger.error(
+                "watch send not delivered context=\(context, privacy: .public)")
+        }
+    }
+
     private func publishWatchExecApprovalPrompt(
         _ prompt: ExecApprovalPrompt,
         reason: String,
@@ -6143,7 +6163,9 @@ extension NodeAppModel {
             sentAtMs: Int64(Date().timeIntervalSince1970 * 1000),
             resetResolutionAttemptId: resetResolutionAttemptId)
         do {
-            _ = try await self.watchMessagingService.sendExecApprovalPrompt(message)
+            self.logWatchSendResult(
+                try await self.watchMessagingService.sendExecApprovalPrompt(message),
+                context: "exec_approval_prompt")
         } catch {
             self.watchExecApprovalLogger
                 .error(
@@ -6186,7 +6208,9 @@ extension NodeAppModel {
             source: source,
             outcomeText: outcomeText)
         do {
-            _ = try await self.watchMessagingService.sendExecApprovalResolved(message)
+            self.logWatchSendResult(
+                try await self.watchMessagingService.sendExecApprovalResolved(message),
+                context: "exec_approval_resolved")
         } catch {
             self.watchExecApprovalLogger
                 .error(
@@ -6266,7 +6290,9 @@ extension NodeAppModel {
             reason: reason,
             expiredAtMs: Int64(Date().timeIntervalSince1970 * 1000))
         do {
-            _ = try await self.watchMessagingService.sendExecApprovalExpired(message)
+            self.logWatchSendResult(
+                try await self.watchMessagingService.sendExecApprovalExpired(message),
+                context: "exec_approval_expired")
         } catch {
             self.watchExecApprovalLogger
                 .error(
@@ -6306,7 +6332,9 @@ extension NodeAppModel {
             requestGatewayStableID: canAcknowledgeRequest ? exactRequestGatewayStableID : nil)
         do {
             guard shouldContinue() else { return }
-            _ = try await self.watchMessagingService.syncExecApprovalSnapshot(message)
+            self.logWatchSendResult(
+                try await self.watchMessagingService.syncExecApprovalSnapshot(message),
+                context: "exec_approval_snapshot")
             if deliveryGeneration != self.gatewayConnectGeneration {
                 await self.syncWatchExecApprovalSnapshot(reason: "\(reason)_route_repair")
             }
@@ -6523,6 +6551,15 @@ extension NodeAppModel {
         // Returning ACKs admission, so TTL/duplicate/gateway decisions and
         // the command itself settle here; snapshot sync runs afterwards and
         // must not delay (or lose) the ACK.
+        // Gateway targeting settles before dedupe recording, so a command
+        // for another gateway does not burn its ID for when it returns.
+        if event.command != .sendChat,
+           !self.watchAppCommandTargetsCurrentGatewayIfTagged(event)
+        {
+            GatewayDiagnostics.log("watch app command skipped: stale gateway target")
+            self.scheduleWatchAppSnapshotSync(reason: "watch_command_stale_gateway")
+            return
+        }
         switch self.watchAppCommandAdmissionGate.admit(
             event,
             nowMs: WatchMessagingPayloadCodec.nowMs())
@@ -6541,13 +6578,6 @@ extension NodeAppModel {
             return
         case .admit:
             break
-        }
-        if event.command != .sendChat,
-           !self.watchAppCommandTargetsCurrentGatewayIfTagged(event)
-        {
-            GatewayDiagnostics.log("watch app command skipped: stale gateway target")
-            self.scheduleWatchAppSnapshotSync(reason: "watch_command_stale_gateway")
-            return
         }
         switch event.command {
         case .refresh:
@@ -6658,7 +6688,9 @@ extension NodeAppModel {
                     commandId: command.commandId,
                     state: .rejected(code: error.code, message: error.message))
                 do {
-                    _ = try await self.watchMessagingService.sendChatDeliveryReceipt(receipt)
+                    self.logWatchSendResult(
+                        try await self.watchMessagingService.sendChatDeliveryReceipt(receipt),
+                        context: "chat_delivery_receipt")
                 } catch {
                     GatewayDiagnostics.log("watch rejection receipt could not be transferred")
                 }
@@ -6779,7 +6811,9 @@ extension NodeAppModel {
         let message = self.makeWatchAppSnapshot(chatPreview: chatPreview, chatDeliveryContext: context)
         do {
             guard shouldContinue() else { return }
-            _ = try await self.watchMessagingService.syncAppSnapshot(message)
+            self.logWatchSendResult(
+                try await self.watchMessagingService.syncAppSnapshot(message),
+                context: "app_snapshot")
             if deliveryGeneration != self.gatewayConnectGeneration {
                 await self.syncWatchAppSnapshot(reason: "\(reason)_route_repair")
             }
@@ -7155,6 +7189,12 @@ extension NodeAppModel {
         }
         guard self.enqueuePendingWatchExecApprovalResolution(routedEvent, synchronize: true) else {
             GatewayDiagnostics.log("watch exec approval resolve rejected: pending queue unavailable")
+            // A queued (transferUserInfo) decision has no reply channel: push
+            // a snapshot so the Watch unfreezes and can retry instead of
+            // holding a decision the phone never took custody of.
+            Task { @MainActor [weak self] in
+                await self?.syncWatchExecApprovalSnapshot(reason: "resolve_admission_rejected")
+            }
             throw WatchMessagingError.admissionUnavailable
         }
         self.schedulePendingWatchExecApprovalResolutionFlush()
@@ -7178,10 +7218,10 @@ extension NodeAppModel {
             routedEvent.gatewayStableID,
             currentGatewayStableID)
         else {
-            // Watch replies can arrive after a gateway switch. Reassert the current
-            // snapshot instead of allowing an old same-ID prompt to target the new gateway.
+            // Watch replies can arrive after a gateway switch. Retain the
+            // decision for its own gateway instead of completing it here.
             await self.syncWatchExecApprovalSnapshot(reason: "stale_gateway_reply")
-            return true
+            return false
         }
         let routeGeneration = self.gatewayRouteGeneration
         var prompt: ExecApprovalPrompt
@@ -7394,14 +7434,15 @@ extension NodeAppModel {
         await self.hydrateWatchExecApprovalCacheIfNeeded(reason: "queued_watch_resolve")
         guard let currentGatewayStableID = currentExecApprovalGatewayStableID() else { return }
         let pending = self.pendingWatchExecApprovalResolutions
-        var discardedMismatchedOwner = false
+        var retainedMismatchedOwner = false
         for event in pending {
             guard GatewayStableIdentifier.matches(
                 event.gatewayStableID,
                 currentGatewayStableID)
             else {
-                discardedMismatchedOwner = true
-                self.removePendingWatchExecApprovalResolution(replyID: event.replyId)
+                // Never ACK-then-delete: a decision for another gateway stays
+                // durably queued until that gateway is current again.
+                retainedMismatchedOwner = true
                 continue
             }
             let completed = await handleWatchExecApprovalResolve(event)
@@ -7409,7 +7450,9 @@ extension NodeAppModel {
                 self.removePendingWatchExecApprovalResolution(replyID: event.replyId)
             }
         }
-        if discardedMismatchedOwner {
+        if retainedMismatchedOwner {
+            GatewayDiagnostics.log(
+                "watch exec approval resolve retained for non-current gateway")
             await self.syncWatchExecApprovalSnapshot(reason: "queued_stale_gateway_reply")
         }
     }

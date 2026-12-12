@@ -3,7 +3,12 @@ package ai.openclaw.app.screencontrol
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.annotation.TargetApi
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Point
+import android.hardware.display.DisplayManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
@@ -13,6 +18,9 @@ import android.os.Looper
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -92,37 +100,41 @@ class AutoAccessibilityService : AccessibilityService() {
     }
 
     private fun dispatch(path: Path, durationMs: Long, onResult: ((Boolean) -> Unit)?) {
-        val gesture = GestureDescription.Builder()
-            .addStroke(
-                GestureDescription.StrokeDescription(
-                    path,
-                    0L,
-                    durationMs.coerceAtLeast(1L),
-                ),
-            )
-            .build()
-
+        // Exactly one callback: rejection, cancellation, and completion race.
+        val settled = AtomicBoolean(false)
+        fun settle(ok: Boolean) {
+            if (settled.compareAndSet(false, true)) onResult?.invoke(ok)
+        }
         val accepted = try {
+            val gesture = GestureDescription.Builder()
+                .addStroke(
+                    GestureDescription.StrokeDescription(
+                        path,
+                        0L,
+                        durationMs.coerceAtLeast(1L),
+                    ),
+                )
+                .build()
             dispatchGesture(
                 gesture,
                 object : GestureResultCallback() {
                     override fun onCompleted(gestureDescription: GestureDescription?) {
-                        onResult?.invoke(true)
+                        settle(true)
                     }
 
                     override fun onCancelled(gestureDescription: GestureDescription?) {
-                        onResult?.invoke(false)
+                        settle(false)
                     }
                 },
                 main,
             )
         } catch (t: Throwable) {
-            // Service unbinding mid-gesture etc.: report failure, never throw
-            // through the invoke path as an untyped error.
+            // Gesture construction (bad coordinates) or service unbinding
+            // mid-gesture: report failure, never throw through the invoke
+            // path as an untyped error.
             false
         }
-
-        if (!accepted) onResult?.invoke(false)
+        if (!accepted) settle(false)
     }
 
     // ---------------------------------------------------------------- screenshot
@@ -176,78 +188,136 @@ class AutoAccessibilityService : AccessibilityService() {
 
     fun home(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }.getOrDefault(false)
 
-    fun recents(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_RECENTS) }.getOrDefault(false)
-
     // ------------------------------------------------- node-level operations
 
     /**
      * Writes text into the currently focused input field (ACTION_SET_TEXT).
      * Uses the service-level focus search so split-screen/floating windows
-     * work, refuses password fields, and re-checks focus right before acting
-     * so text cannot land in a field that lost focus in between.
+     * work, refuses password fields, and re-checks focus (and the expected
+     * foreground package, when given) right before acting so text cannot
+     * land in a field that lost focus or in the wrong app.
      */
-    fun setText(text: String): Boolean {
+    fun setText(text: String, expectedPackage: String? = null): SetTextResult {
         val focused = try {
             findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         } catch (t: Throwable) {
             null
-        } ?: return false
+        } ?: return SetTextResult.UNAVAILABLE
         try {
-            if (focused.isPassword || !focused.isEditable) return false
+            if (focused.isPassword || !focused.isEditable) return SetTextResult.UNAVAILABLE
             val packageName = focused.packageName?.toString()
-            if (!focused.refresh()) return false
-            if (!focused.isFocused || focused.isPassword) return false
-            if (focused.packageName?.toString() != packageName) return false
+            if (expectedPackage != null && packageName != expectedPackage) {
+                return SetTextResult.TARGET_STALE
+            }
+            if (!focused.refresh()) return SetTextResult.UNAVAILABLE
+            if (!focused.isFocused || focused.isPassword) return SetTextResult.UNAVAILABLE
+            if (focused.packageName?.toString() != packageName) return SetTextResult.TARGET_STALE
             val args = Bundle().apply {
                 putCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                     text,
                 )
             }
-            return try {
+            val ok = try {
                 focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             } catch (t: Throwable) {
                 false
             }
+            return if (ok) SetTextResult.OK else SetTextResult.UNAVAILABLE
         } finally {
             recycleQuietly(focused)
         }
     }
 
-    /** Clicks the nearest visible control matching [text], if any. */
-    fun clickText(text: String): Boolean {
-        val root = rootInActiveWindow ?: return false
+    enum class SetTextResult { OK, UNAVAILABLE, TARGET_STALE }
+
+    /** Outcome of [clickTextUnique]. */
+    sealed interface ClickTextResult {
+        data object Clicked : ClickTextResult
+        data object NotFound : ClickTextResult
+        data class Ambiguous(val candidates: Int) : ClickTextResult
+        data object Failed : ClickTextResult
+    }
+
+    /**
+     * Clicks the control matching [text] only when exactly one distinct
+     * clickable target matches; multiple targets are reported instead of
+     * guessing (e.g. two "发送" buttons). Every node touched — matches and
+     * their ancestor chains — is recycled exactly once.
+     */
+    fun clickTextUnique(text: String): ClickTextResult {
+        val root = rootInActiveWindow ?: return ClickTextResult.NotFound
+        val toRecycle: MutableSet<AccessibilityNodeInfo> =
+            Collections.newSetFromMap(IdentityHashMap())
+        toRecycle.add(root)
         try {
             val matches = try {
                 root.findAccessibilityNodeInfosByText(text)
             } catch (t: Throwable) {
-                return false
+                return ClickTextResult.Failed
             }
+            toRecycle.addAll(matches)
+            // Distinct clickable ancestors: a text node and its parent often
+            // both match but resolve to the same button — that is one target.
+            val targets = mutableListOf<AccessibilityNodeInfo>()
             for (node in matches) {
-                val chain = mutableListOf<AccessibilityNodeInfo>()
-                try {
-                    var current: AccessibilityNodeInfo? = node
-                    while (current != null) {
-                        chain.add(current)
-                        if (current.isClickable) {
-                            return try {
-                                current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                            } catch (t: Throwable) {
-                                false
-                            }
-                        }
-                        current = current.parent
+                var current: AccessibilityNodeInfo? = node
+                while (current != null) {
+                    toRecycle.add(current)
+                    if (current.isClickable) {
+                        if (targets.none { it === current }) targets.add(current)
+                        break
                     }
-                } finally {
-                    // node itself is in chain; recycle every collected node once.
-                    chain.forEach(::recycleQuietly)
+                    current = current.parent
                 }
             }
-            return false
+            return when {
+                targets.isEmpty() -> ClickTextResult.NotFound
+                targets.size > 1 -> ClickTextResult.Ambiguous(targets.size)
+                else -> {
+                    val ok = try {
+                        targets.single().performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    } catch (t: Throwable) {
+                        false
+                    }
+                    if (ok) ClickTextResult.Clicked else ClickTextResult.Failed
+                }
+            }
+        } finally {
+            toRecycle.forEach(::recycleQuietly)
+        }
+    }
+
+    /** Package of the active window, for capture metadata and target checks. */
+    fun foregroundPackage(): String? {
+        val root = rootInActiveWindow ?: return null
+        try {
+            return root.packageName?.toString()
         } finally {
             recycleQuietly(root)
         }
     }
+
+    fun isKeyguardLocked(): Boolean =
+        runCatching {
+            getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+        }.getOrDefault(false)
+
+    fun orientationName(): String =
+        when (resources.configuration.orientation) {
+            Configuration.ORIENTATION_PORTRAIT -> "portrait"
+            Configuration.ORIENTATION_LANDSCAPE -> "landscape"
+            else -> "undefined"
+        }
+
+    /** Real display size (including system bars), matching screenshot pixels. */
+    @Suppress("DEPRECATION")
+    fun realScreenSize(): Point? =
+        runCatching {
+            val manager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = manager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return null
+            Point().also { display.getRealSize(it) }
+        }.getOrNull()
 
     @Suppress("DEPRECATION")
     private fun recycleQuietly(node: AccessibilityNodeInfo) {

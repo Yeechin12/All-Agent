@@ -807,6 +807,9 @@ upsert_env "$ENV_FILE" \
   OPENCLAW_OTEL_PRELOADED \
   OPENCLAW_SKIP_ONBOARDING
 
+# .env now holds the gateway token; keep it owner-only regardless of umask.
+chmod 600 "$ENV_FILE" 2>/dev/null || true
+
 if [[ -n "$OFFLINE_MODE" ]]; then
   require_local_docker_image "$IMAGE_NAME"
   echo "==> Using preloaded Docker image: $IMAGE_NAME"

@@ -300,8 +300,13 @@ struct LocalDeviceSettingsScreen: View {
             // does not depend on them (lock screen, Notification Center, or
             // switching away mid-prompt must not discard an authorized result).
             let isCurrent: @MainActor @Sendable () -> Bool = { true }
+            // Read the live application state, not `scenePhase`: this closure
+            // captures a copy of the view struct, whose environment value is
+            // frozen at capture time and would keep reporting the phase from
+            // when the action started. `@State` visibility stays live through
+            // its shared storage.
             let canInitiate: @MainActor @Sendable () -> Bool = {
-                self.isVisible && self.scenePhase == .active
+                self.isVisible && UIApplication.shared.applicationState == .active
             }
             let confirm: @MainActor (IOSDeviceSettingsConsent) async -> Bool = {
                 await self.consent.confirm($0, from: self.consentAnchor)

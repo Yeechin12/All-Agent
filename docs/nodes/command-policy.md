@@ -56,6 +56,21 @@ Dangerous or privacy-heavy commands require a one-time persistent opt-in with `g
 
 Plugin-owned node commands can add a Gateway node-invoke policy. That policy runs after the allowlist check and before forwarding to the node, so raw `node.invoke`, CLI helpers, and dedicated agent tools share the same plugin permission boundary. Dangerous plugin node commands still require explicit `gateway.nodes.commands.allow` opt-in.
 
+### Screen control (Android, this fork)
+
+The bundled `screen-control` plugin owns five Android node commands:
+`mobile.screen.capture` plus the touch actions `mobile.ui.tap`,
+`mobile.ui.swipe`, `mobile.ui.setText`, and `mobile.ui.clickText`. None of
+them are in the Android platform defaults; all five need an explicit
+`gateway.nodes.commands.allow` opt-in (see the allow example in
+`DEPLOYMENT.md`), and the phone must also have the in-app accessibility
+switch on with the accessibility service enabled. The four touch actions are
+marked dangerous and additionally require a per-action operator approval
+(allow-once only, fail-closed when no approval channel is available) before
+each tap/swipe/text entry reaches the phone. Capture is not dangerous-classed
+but still needs the allow opt-in; the dedicated `screen_capture` agent tool
+returns the screenshot as an image and goes through the same policy path.
+
 After a node expands its declared commands, capabilities, or permissions,
 reconnect it, inspect `openclaw nodes pending`, and approve the widened surface
 with `openclaw nodes approve <nodeRequestId>`. Removing declarations does not

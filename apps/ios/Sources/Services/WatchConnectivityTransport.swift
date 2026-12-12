@@ -411,6 +411,7 @@ extension WatchConnectivityTransport: WCSessionDelegate {
 
     func sessionDidBecomeInactive(_ session: WCSession) {
         GatewayDiagnostics.log("watch messaging: session became inactive")
+        self.activationGate.markInactive()
         self.emitStatusUpdate(Self.status(for: session))
     }
 
@@ -454,11 +455,17 @@ extension WatchConnectivityTransport: WCSessionDelegate {
         // only place a background transfer failure surfaces, so record it
         // with the payload family (never payload text) for diagnosis.
         let type = userInfoTransfer.userInfo["type"] as? String ?? "unknown"
+        let businessID = (userInfoTransfer.userInfo["id"] as? String)
+            ?? (userInfoTransfer.userInfo["replyId"] as? String)
+            ?? (userInfoTransfer.userInfo["approvalId"] as? String)
+            ?? (userInfoTransfer.userInfo["commandId"] as? String)
+            ?? "none"
         Self.logger.error(
             "watch transferUserInfo failed type=\(type, privacy: .public): "
                 + "\(error.localizedDescription, privacy: .public)")
         GatewayDiagnostics.log(
-            "watch messaging: transferUserInfo failed type=\(type) error=\(error.localizedDescription)")
+            "watch messaging: transferUserInfo failed type=\(type) id=\(businessID) "
+                + "error=\(error.localizedDescription)")
     }
 
     func sessionReachabilityDidChange(_ session: WCSession) {

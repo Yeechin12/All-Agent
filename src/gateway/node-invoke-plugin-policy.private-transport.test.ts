@@ -92,6 +92,30 @@ describe("private node policy transport", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("fails closed for screen-control commands when the plugin policy is missing", async () => {
+    // Plugin disabled/unloaded but the command stayed in the allow list:
+    // taps must not dispatch straight to the phone without approval.
+    setDangerousDemoCommandRegistry([]);
+    const { context, invoke } = createContext({
+      getRuntimeConfig: () => nodeCommandsConfig({ allow: ["mobile.ui.tap"] }),
+    });
+    await expect(
+      invokeDemoPolicy(context, null, {
+        command: "mobile.ui.tap",
+        params: { x: 1, y: 2 },
+        nodeSession: createNodeSession({
+          declaredCommands: ["mobile.ui.tap"],
+          commands: ["mobile.ui.tap"],
+        }),
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      code: "PLUGIN_POLICY_MISSING",
+      details: { nodeCommandDispatched: false },
+    });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it.each(["owner", "capability", "pairing", "approval"] as const)(
     "rejects private dispatch when %s changes during policy work",
     async (change) => {

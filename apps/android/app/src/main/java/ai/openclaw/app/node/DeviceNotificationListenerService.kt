@@ -261,9 +261,9 @@ class DeviceNotificationListenerService : NotificationListenerService() {
       return null
     }
     val nowEpochMs = System.currentTimeMillis()
-    if (policy.isWithinQuietHours(nowEpochMs = nowEpochMs)) {
-      return null
-    }
+    // Quiet hours defer in the outbox instead of dropping here: the event
+    // is queued and delivered after the window, ageing from its end.
+    val inQuietHours = policy.isWithinQuietHours(nowEpochMs = nowEpochMs)
     if (change == "posted") {
       // Group summaries duplicate their children and ongoing notifications
       // (music, navigation) update constantly; neither is a new alert, and
@@ -271,8 +271,10 @@ class DeviceNotificationListenerService : NotificationListenerService() {
       if (entry.isGroupSummary || entry.isOngoing) {
         return null
       }
+      // postTimeMs in the hash: a genuinely new message with identical
+      // text (another "好") must not be swallowed as a duplicate update.
       val contentHash =
-        listOf(entry.title, entry.text, entry.subText).hashCode()
+        listOf(entry.title, entry.text, entry.subText, entry.postTimeMs).hashCode()
       if (lastForwardedHashByKey[entry.key] == contentHash) {
         return null
       }
@@ -285,8 +287,10 @@ class DeviceNotificationListenerService : NotificationListenerService() {
           return null
         }
       }
-      // Apply burst limits after package/quiet-hour filters so blocked notifications do not consume quota.
-      if (!forwardingLimiter.allow(nowEpochMs, policy.maxEventsPerMinute)) {
+      // Burst limits apply to immediate delivery; deferred quiet-hours
+      // events are paced by the outbox delivery interval instead and must
+      // not consume the posting minute's quota.
+      if (!inQuietHours && !forwardingLimiter.allow(nowEpochMs, policy.maxEventsPerMinute)) {
         return null
       }
       if (lastForwardedHashByKey.size > 512) {

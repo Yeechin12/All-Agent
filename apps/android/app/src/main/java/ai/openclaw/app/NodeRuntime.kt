@@ -454,6 +454,7 @@ internal class NotificationNodeEventOutbox(
   private val capacity: Int = MAX_PENDING_NOTIFICATION_EVENTS,
   private val isAuthorized: (PendingNotificationNodeEvent) -> Boolean = { true },
   private val isDeferred: (PendingNotificationNodeEvent) -> Boolean = { false },
+  private val deferralEndMs: (PendingNotificationNodeEvent) -> Long? = { null },
   private val maxAgeMs: Long = NOTIFICATION_EVENT_MAX_AGE_MS,
   private val isConnected: () -> Boolean = { true },
   private val deliveryIntervalMs: () -> Long = { 0L },
@@ -581,7 +582,9 @@ internal class NotificationNodeEventOutbox(
 
   private fun isExpired(event: PendingNotificationNodeEvent): Boolean {
     val postTimeMs = notificationEventPostTimeMs(event) ?: return false
-    return nowEpochMs() - postTimeMs > maxAgeMs
+    // Quiet-hours events age from the window's end, not their post time.
+    val ageBaseMs = maxOf(postTimeMs, deferralEndMs(event) ?: postTimeMs)
+    return nowEpochMs() - ageBaseMs > maxAgeMs
   }
 
   private fun clearLocked() {
@@ -1056,7 +1059,7 @@ class NodeRuntime internal constructor(
   private val motionHandler = MotionHandler(appContext = appContext)
 
   private val mobileUiHandler = MobileUiHandler()
-  private val screenControlHandler = ScreenControlHandler(appContext = appContext)
+  private val screenControlHandler = ScreenControlHandler()
   private var lastAccessibilitySurface =
     Triple(
       mobileUiHandler.isConnected.value,
@@ -1137,7 +1140,9 @@ class NodeRuntime internal constructor(
           screenControlHandler.isReady()
       },
       notificationsAvailable = {
-        prefs.notificationForwardingEnabled.value &&
+        // Policy.enabled is fail-closed (corrupt package list disables
+        // forwarding), so the advertised surface matches what handlers allow.
+        prefs.getNotificationForwardingPolicy(appPackageName = appContext.packageName).enabled &&
           DeviceNotificationListenerService.isAccessEnabled(appContext)
       },
       voiceWakeAvailable = ::isVoiceWakeCapabilityEnabled,
@@ -1972,6 +1977,7 @@ class NodeRuntime internal constructor(
     NotificationNodeEventOutbox(
       isAuthorized = ::isNotificationEventStillAuthorized,
       isDeferred = ::isNotificationEventDeferred,
+      deferralEndMs = ::notificationEventDeferralEndMs,
       isConnected = nodeSession::isReady,
       deliveryIntervalMs = ::notificationDeliveryIntervalMs,
       invalidateConnection = nodeSession::reconnect,
@@ -2008,6 +2014,15 @@ class NodeRuntime internal constructor(
     return policy.enabled &&
       policy.sessionKey == eventSessionKey &&
       policy.allowsPackage(packageName)
+  }
+
+  /** Quiet-hours end for an event posted inside the window; TTL ages from there. */
+  private fun notificationEventDeferralEndMs(event: PendingNotificationNodeEvent): Long? {
+    if (event.event != "notifications.changed") return null
+    val postTimeMs = notificationEventPostTimeMs(event) ?: return null
+    val policy = prefs.getNotificationForwardingPolicy(appPackageName = appContext.packageName)
+    if (!policy.enabled) return null
+    return policy.quietHoursEndEpochMs(postTimeMs)
   }
 
   /** Quiet hours defer delivery (subject to outbox TTL) instead of dropping. */

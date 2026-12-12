@@ -58,13 +58,14 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
     private let activationGate = WatchSessionActivationGate()
     private let execApprovalSnapshotAcknowledgmentLock = NSLock()
     private var acceptedExecApprovalSnapshotRequestOrder: [WatchExecApprovalSnapshotRequestToken] = []
-    private let directNodeSetupHandler: @MainActor @Sendable (String, Int64) -> Void
+    /// Returns nil when setup was accepted, or a rejection reason for the ACK.
+    private let directNodeSetupHandler: @MainActor @Sendable (String, Int64) -> String?
     @MainActor private var chatDeliveryTask: Task<Void, Never>?
     @MainActor private var chatDeliveryReplayRequested = false
 
     init(
         store: WatchInboxStore,
-        directNodeSetupHandler: @escaping @MainActor @Sendable (String, Int64) -> Void)
+        directNodeSetupHandler: @escaping @MainActor @Sendable (String, Int64) -> String?)
     {
         self.store = store
         self.directNodeSetupHandler = directNodeSetupHandler
@@ -622,6 +623,15 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
         }
     }
 
+    func sessionDidBecomeInactive(_: WCSession) {
+        self.activationGate.markInactive()
+    }
+
+    func sessionDidDeactivate(_ session: WCSession) {
+        self.activationGate.reset()
+        self.beginActivation(session)
+    }
+
     func sessionReachabilityDidChange(_: WCSession) {
         Task { @MainActor in self.replayChatDelivery() }
     }
@@ -652,9 +662,14 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
     {
         guard let error else { return }
         let type = userInfoTransfer.userInfo["type"] as? String ?? "unknown"
+        let businessID = (userInfoTransfer.userInfo["id"] as? String)
+            ?? (userInfoTransfer.userInfo["replyId"] as? String)
+            ?? (userInfoTransfer.userInfo["approvalId"] as? String)
+            ?? (userInfoTransfer.userInfo["commandId"] as? String)
+            ?? "none"
         Logger(subsystem: "ai.openclaw.watch", category: "messaging")
             .error(
-                "transferUserInfo failed type=\(type, privacy: .public): "
+                "transferUserInfo failed type=\(type, privacy: .public) id=\(businessID, privacy: .public): "
                     + "\(error.localizedDescription, privacy: .public)")
     }
 
@@ -712,8 +727,11 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
            let sentAtMs = (payload["sentAtMs"] as? NSNumber)?.int64Value
         {
             Task { @MainActor in
-                self.directNodeSetupHandler(setupCode, sentAtMs)
-                acknowledgment?.accept()
+                if let rejection = self.directNodeSetupHandler(setupCode, sentAtMs) {
+                    acknowledgment?.reject(reason: rejection)
+                } else {
+                    acknowledgment?.accept()
+                }
             }
             return
         }
@@ -752,7 +770,18 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
         Task { @MainActor in
             switch message {
             case let .notification(incoming):
-                self.store.consume(message: incoming, transport: transport)
+                // Cross-gateway/deferred notifications must not ACK as
+                // delivered: the phone then keeps a queued copy and its
+                // send result stays honest.
+                switch self.store.consume(message: incoming, transport: transport) {
+                case .displayed, .duplicate:
+                    acknowledgment?.accept()
+                case .deferredOtherGateway:
+                    acknowledgment?.reject(reason: "deferred_other_gateway")
+                case .dropped:
+                    acknowledgment?.reject(reason: "stale_or_expired")
+                }
+                return
             case let .approvalPrompt(prompt):
                 self.store.consume(execApprovalPrompt: prompt, transport: transport)
             case let .approvalResolved(resolved):

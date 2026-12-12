@@ -79,3 +79,33 @@ it("asks for a node when several could capture", async () => {
   const tool = createScreenCaptureTool();
   await expect(tool.execute("call-1", {})).rejects.toThrow("pass node to choose one");
 });
+
+it("retries once when the phone reports SCREENSHOT_BUSY", async () => {
+  callGatewayTool
+    .mockResolvedValueOnce({
+      payload: { ok: false, code: "SCREENSHOT_BUSY", message: "busy" },
+    })
+    .mockResolvedValueOnce({
+      payload: {
+        format: "jpeg",
+        mimeType: "image/jpeg",
+        base64: "aGVsbG8=",
+        width: 720,
+        height: 1600,
+        screenWidth: 1080,
+        screenHeight: 2400,
+        scale: 1.5,
+        packageName: "com.tencent.mm",
+        timestampMs: 123,
+        orientation: "portrait",
+      },
+    });
+  const tool = createScreenCaptureTool();
+  const result = await tool.execute("call-1", {});
+  expect(callGatewayTool).toHaveBeenCalledTimes(2);
+  expect(result.content[0]).toEqual({
+    type: "text",
+    text: expect.stringContaining("Foreground app: com.tencent.mm"),
+  });
+  expect(result.details).toMatchObject({ packageName: "com.tencent.mm" });
+});

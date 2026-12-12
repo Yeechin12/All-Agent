@@ -336,8 +336,23 @@ import WatchKit
         self.execApprovalReviewStatusAt = Date()
     }
 
-    func consume(message: WatchNotifyMessage, transport: String) {
-        guard self.routeGatewayPayload(.notification(message: message, transport: transport)) else { return }
+    enum NotifyConsumeOutcome: Equatable {
+        case displayed
+        case duplicate
+        case deferredOtherGateway
+        case dropped
+    }
+
+    @discardableResult
+    func consume(message: WatchNotifyMessage, transport: String) -> NotifyConsumeOutcome {
+        switch self.routeGatewayPayloadOutcome(.notification(message: message, transport: transport)) {
+        case .proceed:
+            break
+        case .deferred:
+            return .deferredOtherGateway
+        case .dropped:
+            return .dropped
+        }
         let messageID = message.id?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let deliveryKey = self.deliveryKey(
@@ -347,7 +362,7 @@ import WatchKit
             sentAtMs: message.sentAtMs)
         guard !self.recentDeliveryKeys.contains(deliveryKey) else {
             Self.logger.notice("watch notify dropped: duplicate delivery")
-            return
+            return .duplicate
         }
         // An older copy arriving after a newer notification (cross-transport
         // reordering, deferred replay) must not overwrite it. The guard is
@@ -358,7 +373,7 @@ import WatchKit
            sentAtMs < lastSentAtMs
         {
             Self.logger.notice("watch notify dropped: stale sentAtMs")
-            return
+            return .dropped
         }
 
         let normalizedTitle = message.title.isEmpty ? "OpenClaw" : message.title
@@ -409,6 +424,7 @@ import WatchKit
                 risk: message.risk,
                 stillCurrent: { self.lastDeliveryKey == deliveryKey })
         }
+        return .displayed
     }
 
     func consume(
@@ -985,24 +1001,34 @@ extension WatchInboxStore {
 // MARK: - Gateway routing and persistence
 
 extension WatchInboxStore {
+    enum GatewayRouteOutcome: Equatable {
+        case proceed
+        case deferred
+        case dropped
+    }
+
     private func routeGatewayPayload(_ payload: DeferredGatewayPayload) -> Bool {
+        self.routeGatewayPayloadOutcome(payload) == .proceed
+    }
+
+    private func routeGatewayPayloadOutcome(_ payload: DeferredGatewayPayload) -> GatewayRouteOutcome {
         guard let incomingGatewayID = WatchGatewayID.exact(payload.gatewayStableID) else {
-            return false
+            return .dropped
         }
-        guard let activeSnapshot = appSnapshot else { return true }
+        guard let activeSnapshot = appSnapshot else { return .proceed }
         let activeGatewayID = WatchGatewayID.exact(activeSnapshot.gatewayStableID)
-        guard !Self.gatewayIDsMatch(incomingGatewayID, activeGatewayID) else { return true }
+        guard !Self.gatewayIDsMatch(incomingGatewayID, activeGatewayID) else { return .proceed }
         if let payloadSentAtMs = payload.sentAtMs,
            let snapshotSentAtMs = activeSnapshot.sentAtMs,
            payloadSentAtMs <= snapshotSentAtMs
         {
-            return false
+            return .dropped
         }
         if WatchDeferredPayloadOrdering.isExpired(
             expiresAtMs: payload.expiresAtMs,
             nowMs: Self.nowMs())
         {
-            return false
+            return .dropped
         }
 
         self.deferredGatewayPayloads.append(payload)
@@ -1011,7 +1037,7 @@ extension WatchInboxStore {
                 self.deferredGatewayPayloads.count - Self.maxDeferredGatewayPayloads)
         }
         self.persistState()
-        return false
+        return .deferred
     }
 
     private func acceptsGatewayOwner(_ gatewayStableID: String?) -> Bool {
@@ -1446,6 +1472,9 @@ extension WatchInboxStore {
             lastNotifyGatewayStableID: lastNotifyGatewayStableID)
         guard let data = try? JSONEncoder().encode(state) else { return }
         self.defaults.set(data, forKey: Self.persistedStateKey)
+        if !self.defaults.synchronize() {
+            Self.logger.error("watch inbox persistState synchronize failed")
+        }
     }
 
     private func deliveryKey(messageID: String?, title: String, body: String, sentAtMs: Int64?) -> String {

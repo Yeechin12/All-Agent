@@ -667,7 +667,7 @@ struct WatchRelayHardeningTests {
     }
 
     @Test func `app command gate expires stale commands and dedupes by command id`() {
-        var gate = WatchAppCommandAdmissionGate()
+        var gate = WatchAppCommandAdmissionGate(defaults: nil)
         let nowMs: Int64 = 1_000_000
         func event(
             _ id: String,
@@ -690,6 +690,34 @@ struct WatchRelayHardeningTests {
         #expect(gate.admit(event("d", .openChat, sentAtMs: nowMs - 61_000), nowMs: nowMs) == .expired)
         #expect(gate.admit(event("e", .openChat, sentAtMs: nil), nowMs: nowMs) == .expired)
         #expect(gate.admit(event("f", .refresh, sentAtMs: nowMs - 3_600_000), nowMs: nowMs) == .admit)
+    }
+
+    @Test func `app command dedupe survives relaunch via persisted ids`() throws {
+        let suite = try #require(UserDefaults(suiteName: "watch-gate-test-\(UUID().uuidString)"))
+        let nowMs: Int64 = 2_000_000
+        func event(_ id: String) -> WatchAppCommandEvent {
+            WatchAppCommandEvent(
+                commandId: id,
+                command: .stopTalk,
+                sessionKey: nil,
+                gatewayStableID: nil,
+                text: nil,
+                sentAtMs: nowMs,
+                transport: "transferUserInfo")
+        }
+        var first = WatchAppCommandAdmissionGate(defaults: suite)
+        #expect(first.admit(event("x"), nowMs: nowMs) == .admit)
+        var relaunched = WatchAppCommandAdmissionGate(defaults: suite)
+        #expect(relaunched.admit(event("x"), nowMs: nowMs) == .duplicate)
+    }
+
+    @Test func `activation gate drops stale success when session goes inactive`() {
+        let gate = WatchSessionActivationGate()
+        #expect(gate.beginActivation())
+        gate.complete(activated: true, errorDescription: nil)
+        #expect(!gate.beginActivation())
+        gate.markInactive()
+        #expect(gate.beginActivation())
     }
 
     @Test func `reply observation backoff doubles to a five minute cap`() {

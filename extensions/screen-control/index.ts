@@ -8,22 +8,34 @@ import { SCREEN_CAPTURE_TOOL_DESCRIPTOR } from "./src/capture-tool-descriptor.js
  * Registers node-invoke commands routed to Android nodes that advertise the
  * matching capability (AccessibilityService-backed screen control):
  *
- *  - mobile.screen.capture : capture the screen
+ *  - mobile.screen.capture : capture the screen (dangerous: full-screen view)
  *  - mobile.ui.tap        : tap at coordinates
+ *  - mobile.ui.longPress  : long-press at coordinates
  *  - mobile.ui.swipe      : swipe between coordinates
  *  - mobile.ui.setText    : set text via accessibility ACTION_SET_TEXT
+ *  - mobile.ui.clickText  : click the unique control matching a text
+ *  - mobile.ui.back/home  : system Back / Home
  *
  * The agent loop orchestrates: screen_capture tool -> model sees the screen
- * as an image -> model calls tap/swipe/setText -> capture again. The
+ * as an image -> model calls tap/swipe/setText/clickText -> capture again. The
  * dedicated screen_capture tool returns a real image content block plus the
  * image/screen size and coordinate scale. Touch actions are sensitive:
  * every tap/swipe/setText requires an explicit per-action operator approval
  * before it reaches the phone, and fails closed when no approval channel is
  * available. Approvals are allow-once only; there is no standing grant for
  * screen actions, because each action targets different coordinates/text.
+ * Actions may carry expectedPackage (from the capture payload); the phone
+ * refuses with TARGET_STALE when the foreground app has changed.
  */
 
-type ActionCommand = "mobile.ui.tap" | "mobile.ui.swipe" | "mobile.ui.setText";
+type ActionCommand =
+  | "mobile.ui.tap"
+  | "mobile.ui.longPress"
+  | "mobile.ui.swipe"
+  | "mobile.ui.setText"
+  | "mobile.ui.clickText"
+  | "mobile.ui.back"
+  | "mobile.ui.home";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -36,22 +48,48 @@ function readCoordinate(params: Record<string, unknown>, key: string): string {
 
 function describeAction(command: string, params: unknown): string {
   const record = isRecord(params) ? params : {};
+  let action: string;
   switch (command as ActionCommand) {
     case "mobile.ui.tap":
-      return `Tap at (${readCoordinate(record, "x")}, ${readCoordinate(record, "y")})`;
+      action = `Tap at (${readCoordinate(record, "x")}, ${readCoordinate(record, "y")})`;
+      break;
+    case "mobile.ui.longPress":
+      action = `Long-press at (${readCoordinate(record, "x")}, ${readCoordinate(record, "y")})`;
+      break;
     case "mobile.ui.swipe":
-      return (
+      action =
         `Swipe from (${readCoordinate(record, "x1")}, ${readCoordinate(record, "y1")}) ` +
-        `to (${readCoordinate(record, "x2")}, ${readCoordinate(record, "y2")})`
-      );
+        `to (${readCoordinate(record, "x2")}, ${readCoordinate(record, "y2")})`;
+      break;
     case "mobile.ui.setText": {
       const text = typeof record.text === "string" ? record.text : "";
-      const preview = text.length > 80 ? `${text.slice(0, 80)}…` : text;
-      return `Type text: ${JSON.stringify(preview)}`;
+      if (text === "") {
+        action = "Clear the focused text field";
+      } else {
+        const preview = text.length > 80 ? `${text.slice(0, 80)}…` : text;
+        action = `Type text: ${JSON.stringify(preview)}`;
+      }
+      break;
     }
+    case "mobile.ui.clickText": {
+      const text = typeof record.text === "string" ? record.text : "";
+      action = `Click the control labeled ${JSON.stringify(text)}`;
+      break;
+    }
+    case "mobile.ui.back":
+      action = "Press system Back";
+      break;
+    case "mobile.ui.home":
+      action = "Press system Home";
+      break;
     default:
-      return command;
+      action = command;
   }
+  const expected =
+    typeof record.expectedPackage === "string" && record.expectedPackage.trim()
+      ? record.expectedPackage.trim()
+      : undefined;
+  return expected ? `${action} (only if ${expected} is in front)` : action;
 }
 
 async function handleTouchAction(ctx: OpenClawPluginNodeInvokePolicyContext) {
@@ -84,6 +122,7 @@ async function handleTouchAction(ctx: OpenClawPluginNodeInvokePolicyContext) {
     };
   }
   return await ctx.invokeNode();
+}
 
 function createLazyCaptureTool(): AnyAgentTool {
   let toolPromise: Promise<AnyAgentTool> | undefined;
@@ -108,10 +147,21 @@ export default definePluginEntry({
     api.registerTool(createLazyCaptureTool());
     api.registerNodeInvokePolicy({
       commands: ["mobile.screen.capture"],
+      // Full-screen view: same grading as screen.record / camera.snap.
+      // Explicit allow only; no defaultPlatforms.
+      dangerous: true,
       handle: async (ctx) => await ctx.invokeNode(),
     });
     api.registerNodeInvokePolicy({
-      commands: ["mobile.ui.tap", "mobile.ui.swipe", "mobile.ui.setText"],
+      commands: [
+        "mobile.ui.tap",
+        "mobile.ui.longPress",
+        "mobile.ui.swipe",
+        "mobile.ui.setText",
+        "mobile.ui.clickText",
+        "mobile.ui.back",
+        "mobile.ui.home",
+      ],
       dangerous: true,
       handle: handleTouchAction,
     });

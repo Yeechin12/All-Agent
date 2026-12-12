@@ -134,3 +134,29 @@ internal class NotificationBurstLimiter {
     }
   }
 }
+
+/**
+ * Epoch ms when the quiet-hours window containing [epochMs] ends, or null
+ * when quiet hours are off or [epochMs] is outside the window. Deferred
+ * notification events age from this instant, not from their post time, so
+ * a message posted at 23:00 is not expired by the 07:00 delivery.
+ */
+internal fun NotificationForwardingPolicy.quietHoursEndEpochMs(
+  epochMs: Long,
+  zoneId: ZoneId = ZoneId.systemDefault(),
+): Long? {
+  if (!quietHoursEnabled) return null
+  val startMinutes = parseLocalHourMinute(quietStart) ?: return null
+  val endMinutes = parseLocalHourMinute(quietEnd) ?: return null
+  if (startMinutes == endMinutes) return null // all-day quiet: no end to age from
+  val zoned = Instant.ofEpochMilli(epochMs).atZone(zoneId)
+  val nowMinutes = zoned.hour * 60 + zoned.minute
+  val endToday = zoned.toLocalDate().atTime(endMinutes / 60, endMinutes % 60).atZone(zoneId)
+  return when {
+    startMinutes < endMinutes ->
+      if (nowMinutes in startMinutes until endMinutes) endToday.toInstant().toEpochMilli() else null
+    nowMinutes >= startMinutes -> endToday.plusDays(1).toInstant().toEpochMilli()
+    nowMinutes < endMinutes -> endToday.toInstant().toEpochMilli()
+    else -> null
+  }
+}

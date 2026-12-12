@@ -92,6 +92,7 @@ const androidEnums: EnumSpec[] = [
     ["CallLog", "callLog"],
     ["VoiceWake", "voiceWake"],
     ["MobileUI", "mobileUI"],
+    ["ScreenControl", "screenControl"],
   ]),
   enumSpec("OpenClawCameraCommand", "camera.", [
     ["List", "list"],

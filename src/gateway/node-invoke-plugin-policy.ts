@@ -17,7 +17,11 @@ import type {
 } from "../plugins/types.js";
 import type { AgentRuntimeIdentity } from "./agent-runtime-identity-token.js";
 import { ApprovalObserverClosedError } from "./exec-approval-lifecycle.js";
-import { isNodeCommandAllowed, resolveNodeCommandAllowlist } from "./node-command-policy.js";
+import {
+  isNodeCommandAllowed,
+  resolveNodeCommandAllowlist,
+  SCREEN_CONTROL_DANGEROUS_COMMANDS,
+} from "./node-command-policy.js";
 import {
   consumeNodeInvokePlacementGrant,
   prepareNodeInvokePlacementGrant,
@@ -171,6 +175,25 @@ export async function applyPluginNodeInvokePolicy(params: {
     candidate.policy.commands.includes(params.command),
   );
   if (!entry) {
+    // Screen-control commands are only safe behind the plugin's per-action
+    // approval. If the plugin is disabled/unloaded while the commands stay
+    // in gateway.nodes.commands.allow, fail closed instead of dispatching
+    // taps straight to the phone.
+    if (SCREEN_CONTROL_DANGEROUS_COMMANDS.includes(params.command.trim())) {
+      recordNodeDecision({
+        pluginId: "screen-control",
+        outcome: "denied",
+        coverageState: "enforced",
+        reasonCode: "node_plugin_policy_missing",
+        summary: "A screen-control command was denied because the screen-control plugin policy was missing.",
+      });
+      return {
+        ok: false,
+        code: "PLUGIN_POLICY_MISSING",
+        message: `node.invoke ${params.command} requires the screen-control plugin (per-action approval); enable the plugin or remove the command from gateway.nodes.commands.allow`,
+        details: { nodeCommandDispatched: false },
+      };
+    }
     const dangerousCommand = findDangerousPluginNodeCommand(registry, params.command);
     if (dangerousCommand) {
       recordNodeDecision({
@@ -188,6 +211,18 @@ export async function applyPluginNodeInvokePolicy(params: {
       };
     }
     return null;
+  }
+
+  if (
+    SCREEN_CONTROL_DANGEROUS_COMMANDS.includes(params.command.trim()) &&
+    entry.pluginId !== "screen-control"
+  ) {
+    return {
+      ok: false,
+      code: "PLUGIN_POLICY_MISSING",
+      message: `node.invoke ${params.command} requires the screen-control plugin policy, not plugin ${entry.pluginId}`,
+      details: { nodeCommandDispatched: false },
+    };
   }
 
   let risk: OpenClawPluginNodeInvokePolicyContext["risk"];

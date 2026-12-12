@@ -105,7 +105,8 @@ struct OpenClawWatchApp: App {
                         let receiver = WatchConnectivityReceiver(
                             store: self.inboxStore,
                             directNodeSetupHandler: { [weak directNode = self.directNode] setupCode, sentAtMs in
-                                directNode?.configure(setupCode: setupCode, sentAtMs: sentAtMs)
+                                guard let directNode else { return "setup_unavailable" }
+                                return directNode.configure(setupCode: setupCode, sentAtMs: sentAtMs)
                             })
                         receiver.activate()
                         self.receiver = receiver

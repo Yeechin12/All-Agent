@@ -135,6 +135,10 @@ class InvokeDispatcher(
       Command("mobile.ui.tap", screenControlHandler::handleTap, screenControlGate),
       Command("mobile.ui.swipe", screenControlHandler::handleSwipe, screenControlGate),
       Command("mobile.ui.setText", screenControlHandler::handleSetText, screenControlGate),
+      Command("mobile.ui.clickText", screenControlHandler::handleClickText, screenControlGate),
+      Command("mobile.ui.longPress", screenControlHandler::handleLongPress, screenControlGate),
+      Command("mobile.ui.back", screenControlHandler::handleBack, screenControlGate),
+      Command("mobile.ui.home", screenControlHandler::handleHome, screenControlGate),
       Command("debug.logs", { debugHandler.handleLogs() }, debugGate),
       Command("debug.ed25519", { debugHandler.handleEd25519() }, debugGate),
     )
@@ -171,7 +175,10 @@ class InvokeDispatcher(
       if (motionActivityGate.isAvailable() || motionPedometerGate.isAvailable()) add(OpenClawCapability.Motion.rawValue)
       if (callLogGate.isAvailable()) add(OpenClawCapability.CallLog.rawValue)
       if (voiceWakeAvailable()) add(OpenClawCapability.VoiceWake.rawValue)
-      if (mobileUiGate.isAvailable() || screenControlGate.isAvailable()) add(OpenClawCapability.MobileUI.rawValue)
+      if (mobileUiGate.isAvailable()) add(OpenClawCapability.MobileUI.rawValue)
+      // Independent capability: screen control alone must not advertise
+      // mobileUI (the mobile_ui tool needs observe/act, which this is not).
+      if (screenControlGate.isAvailable()) add("screenControl")
     }
 }
 

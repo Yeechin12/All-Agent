@@ -264,6 +264,31 @@ class NotificationForwardingPolicyTest {
   }
 
   @Test
+  fun quietHoursEndEpochMs_resolvesOvernightWindow() {
+    val policy =
+      NotificationForwardingPolicy(
+        enabled = true,
+        mode = NotificationPackageFilterMode.Blocklist,
+        packages = emptySet(),
+        quietHoursEnabled = true,
+        quietStart = "22:00",
+        quietEnd = "07:00",
+        maxEventsPerMinute = 20,
+        sessionKey = null,
+      )
+    val zone = ZoneId.of("UTC")
+    fun at(day: Int, hour: Int, minute: Int): Long =
+      LocalDateTime.of(2024, 1, day, hour, minute).atZone(zone).toInstant().toEpochMilli()
+
+    // Posted 23:30 on the 6th: window ends 07:00 on the 7th.
+    assertEquals(at(7, 7, 0), policy.quietHoursEndEpochMs(at(6, 23, 30), zone))
+    // Posted 03:00 on the 7th: ends 07:00 the same day.
+    assertEquals(at(7, 7, 0), policy.quietHoursEndEpochMs(at(7, 3, 0), zone))
+    // Midday is outside the window.
+    assertEquals(null, policy.quietHoursEndEpochMs(at(7, 12, 0), zone))
+  }
+
+  @Test
   fun burstLimiter_blocksEventsAboveLimitInSameMinute() {
     val limiter = NotificationBurstLimiter()
     val minute = 1_704_098_400_000L

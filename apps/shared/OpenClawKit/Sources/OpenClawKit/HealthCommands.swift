@@ -10,6 +10,17 @@ public enum OpenClawHealthSummaryPeriod: String, Codable, Sendable, CaseIterable
     case month
 }
 
+/// Where the heart-rate zone anchor came from. Encodes as the plain string
+/// ("period" / "recent7Days") it always was on the wire; the enum only makes
+/// the Swift side exhaustive.
+public enum OpenClawHealthHeartRateZoneAnchorSource: String, Codable, Sendable, CaseIterable {
+    /// The period's own resting heart rate anchored the zones.
+    case period
+    /// The trailing 7-day resting average was used because the period had none
+    /// (common in the morning, before today's resting sample exists).
+    case recent7Days
+}
+
 public struct OpenClawHealthSummaryParams: Codable, Sendable, Equatable {
     public var period: OpenClawHealthSummaryPeriod
 
@@ -32,10 +43,17 @@ public struct OpenClawHealthSummaryParams: Codable, Sendable, Equatable {
 
 /// One calendar day of the daily trend series. Fields are nil when Apple Health has
 /// no data for that day; the day itself is always present so consumers can align the
-/// series with calendar dates.
+/// series with calendar dates. A present-but-zero value (e.g. a night fully spent
+/// awake) stays 0 rather than collapsing to nil.
 public struct OpenClawHealthDailyPoint: Codable, Sendable, Equatable {
+    /// Local calendar date of this point, `yyyy-MM-dd` in the payload's
+    /// `timeZoneIdentifier` — not a UTC instant.
     public var dateISO: String
     public var stepCount: Int?
+    /// Sleep for the night that ended (woke) on this date, plus any nap that
+    /// ended on this date. Steps, resting heart rate, and HRV use the plain
+    /// calendar day; only sleep is attributed to its wake day, so "today"
+    /// sleep means last night through this morning.
     public var sleepDurationMinutes: Int?
     public var restingHeartRateBpm: Double?
     public var hrvMs: Double?
@@ -55,14 +73,28 @@ public struct OpenClawHealthDailyPoint: Codable, Sendable, Equatable {
     }
 }
 
+/// Aggregates only; raw HealthKit samples never leave the device. Any field is
+/// nil when its metric has no data in the period (or that one query failed);
+/// a field that is present may legitimately be 0. Whole-request failures are
+/// reported as errors instead: `HEALTH_DISABLED` (sharing switch off or
+/// revoked mid-query), `HEALTH_LOCKED` (device locked), `HEALTH_UNAUTHORIZED`,
+/// and `HEALTH_UNAVAILABLE` (Health data unavailable on this device).
 public struct OpenClawHealthSummaryPayload: Codable, Sendable, Equatable {
     public var period: OpenClawHealthSummaryPeriod
     public var startISO: String
     public var endISO: String
+    /// The calendar time zone every day boundary, `dateISO`, and sleep wake-day
+    /// attribution in this payload was computed in.
     public var timeZoneIdentifier: String
     public var stepCount: Int?
+    /// Total sleep for the nights that ended on a day inside the period
+    /// (today = last night through this morning), awake segments subtracted.
     public var sleepDurationMinutes: Int?
     public var restingHeartRateBpm: Double?
+    /// Merged workout sessions overlapping the period: overlapping records of
+    /// the same workout from multiple sources count once, and duration is the
+    /// merged, period-clipped union, so it is never double counted. Nil when
+    /// no workout overlaps the period.
     public var workoutCount: Int?
     public var workoutDurationMinutes: Int?
     /// Average HRV (SDNN) over the period, in milliseconds.
@@ -70,17 +102,22 @@ public struct OpenClawHealthSummaryPayload: Codable, Sendable, Equatable {
     /// Average blood oxygen (SpO2) over the period, as a percentage (0–100).
     public var oxygenSaturationPercent: Double?
     /// Sleep minutes keyed by stage: "inBed", "asleep", "awake", "asleepCore",
-    /// "asleepDeep", "asleepREM". Stages can overlap, so the shares may not sum to
-    /// `sleepDurationMinutes`.
+    /// "asleepDeep", "asleepREM", over the same wake-day window as
+    /// `sleepDurationMinutes`. Unknown future stages are skipped, never
+    /// reported under a synthesized key. Stages can overlap, so the shares may
+    /// not sum to `sleepDurationMinutes`. Nil when no sleep data is attributed
+    /// to the period.
     public var sleepStageMinutes: [String: Int]?
     /// Minutes spent in each heart-rate zone: "rest", "fatBurn", "cardio", "peak".
     /// Zone thresholds are anchored to the measured resting heart rate; see
-    /// HealthSummaryService for the band definitions.
+    /// HealthSummaryService for the band definitions. Instantaneous samples are
+    /// attributed the time until the next sample, capped per sample, with
+    /// overlapping sources merged so no minute counts twice. Nil when there is
+    /// no heart-rate data or no resting anchor; individual zones may be 0.
     public var heartRateZoneMinutes: [String: Int]?
-    /// Where the heart-rate zone anchor came from: "period" when the period's
-    /// own resting heart rate anchored the zones, "recent7Days" when the
-    /// trailing 7-day resting average was used because the period had none.
-    public var heartRateZoneAnchorSource: String?
+    /// Where the heart-rate zone anchor came from; nil exactly when
+    /// `heartRateZoneMinutes` is nil.
+    public var heartRateZoneAnchorSource: OpenClawHealthHeartRateZoneAnchorSource?
     /// Per-day series (stepCount / sleepDurationMinutes / restingHeartRateBpm /
     /// hrvMs) for the requested period. Today returns a single point.
     public var daily: [OpenClawHealthDailyPoint]?
@@ -99,7 +136,7 @@ public struct OpenClawHealthSummaryPayload: Codable, Sendable, Equatable {
         oxygenSaturationPercent: Double? = nil,
         sleepStageMinutes: [String: Int]? = nil,
         heartRateZoneMinutes: [String: Int]? = nil,
-        heartRateZoneAnchorSource: String? = nil,
+        heartRateZoneAnchorSource: OpenClawHealthHeartRateZoneAnchorSource? = nil,
         daily: [OpenClawHealthDailyPoint]? = nil)
     {
         self.period = period

@@ -21,6 +21,9 @@ type CapturePayload = {
   screenWidth?: number;
   screenHeight?: number;
   scale?: number;
+  packageName?: string;
+  timestampMs?: number;
+  orientation?: string;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -71,6 +74,9 @@ export function parseCapturePayload(payload: unknown): CapturePayload {
     screenWidth: readNumber(payload, "screenWidth"),
     screenHeight: readNumber(payload, "screenHeight"),
     scale: readNumber(payload, "scale"),
+    packageName: typeof payload.packageName === "string" ? payload.packageName : undefined,
+    timestampMs: readNumber(payload, "timestampMs"),
+    orientation: typeof payload.orientation === "string" ? payload.orientation : undefined,
   };
 }
 
@@ -116,23 +122,44 @@ export function createScreenCaptureTool(): AnyAgentTool {
       const nodeQuery =
         typeof params.node === "string" && params.node.trim() ? params.node.trim() : undefined;
       const nodeId = pickCaptureNode(nodes, nodeQuery);
-      const raw = await callGatewayTool<{ payload: unknown }>("node.invoke", gatewayOpts, {
-        nodeId,
-        command: CAPTURE_COMMAND,
-        params: { maxWidth, quality, format: "jpeg" },
-        idempotencyKey: crypto.randomUUID(),
-      });
+      const invokeCapture = () =>
+        callGatewayTool<{ payload: unknown }>("node.invoke", gatewayOpts, {
+          nodeId,
+          command: CAPTURE_COMMAND,
+          params: { maxWidth, quality, format: "jpeg" },
+          idempotencyKey: crypto.randomUUID(),
+        });
+      let raw: { payload: unknown };
+      try {
+        raw = await invokeCapture();
+        // The phone serializes screen actions; a capture racing a tap gets
+        // SCREENSHOT_BUSY. Wait briefly and retry once instead of failing.
+        const payload = isRecord(raw) ? raw.payload : raw;
+        if (isRecord(payload) && payload.ok === false && payload.code === "SCREENSHOT_BUSY") {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          raw = await invokeCapture();
+        }
+      } catch (err) {
+        if (!(err instanceof Error) || !err.message.includes("SCREENSHOT_BUSY")) {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        raw = await invokeCapture();
+      }
       const capture = parseCapturePayload(isRecord(raw) ? raw.payload : raw);
       const scale =
         capture.scale ??
         (capture.width && capture.screenWidth ? capture.screenWidth / capture.width : 1);
       const sizeText =
-        capture.width && capture.height
+        (capture.width && capture.height
           ? `Image ${capture.width}x${capture.height}` +
             (capture.screenWidth && capture.screenHeight
               ? `, screen ${capture.screenWidth}x${capture.screenHeight}, scale ${scale.toFixed(3)} (tap/swipe coordinates are screen pixels = image point x scale)`
               : "")
-          : "Screen capture";
+          : "Screen capture") +
+        (capture.packageName
+          ? `. Foreground app: ${capture.packageName} — pass expectedPackage: ${JSON.stringify(capture.packageName)} on tap/swipe/setText/clickText so the phone refuses if the app changed`
+          : "");
       return {
         content: [
           { type: "text" as const, text: sizeText },
@@ -146,6 +173,9 @@ export function createScreenCaptureTool(): AnyAgentTool {
           screenHeight: capture.screenHeight,
           scale,
           mimeType: capture.mimeType,
+          packageName: capture.packageName,
+          timestampMs: capture.timestampMs,
+          orientation: capture.orientation,
         },
       };
     },

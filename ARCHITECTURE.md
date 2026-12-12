@@ -51,7 +51,7 @@ Gateway 在服务器上永远读不到。设备端工具执行让「Agent 大脑
 ### 1. Android Computer-Use【fork 新增】
 
 ```
-Gateway 工具 screen.control【fork 新增】
+Gateway 工具 screen_capture【fork 新增】+ 节点命令 mobile.screen.capture / mobile.ui.tap / mobile.ui.swipe / mobile.ui.setText / mobile.ui.clickText
   循环：
    1. 截图请求 → Android 节点 takeScreenshot（API 30+，你的模块已有）
    2. 截图 → 云端视觉 API（已定：用户自己的 key）→ 动作 JSON
@@ -69,7 +69,7 @@ Apple Watch（传感器）
   → 自动同步进 iPhone HealthKit【系统行为，无需代码】
 iPhone 节点 HealthSummaryService【现有：读步数/睡眠/静息心率/运动】
   → fork 扩展：+HRV/血氧/睡眠分期/心率区间 + 趋势查询
-  → Gateway 注册 health.query 工具【fork 新增】
+  → Gateway 节点命令 health.summary（period: today/week/month）
   → Agent 自然语言调用（"昨晚睡得怎么样"）
 watchOS App【自研，搁置】：抬腕速览/实时 workout 心率/快捷动作——
   纯展示层，不参与数据通路（数据还是 iPhone 一条路）
@@ -110,9 +110,9 @@ watchOS App【自研，搁置】：抬腕速览/实时 workout 心率/快捷动�
 - 部署件：docker-compose、setup.sh、tailscale 文档
 
 **fork 新增（要写的）**：
-1. Gateway 工具注册：screen.control（computer-use 循环 + 审批挂接）
+1. Gateway 工具注册：screen_capture（computer-use 循环 + tap/swipe/setText/clickText 逐次审批）
 2. Android 集成：你的 screen-control 模块复活进 App（manifest/权限/能力广播）
-3. Gateway 工具注册：health.query + HealthSummaryService 扩展（数据类型+趋势）
+3. 健康命令：health.summary + HealthSummaryService 扩展（数据类型+趋势）
 4. Android：微信通知监听、闹钟、通话记录（NotificationListener 等）
 5. 服务端工具：航班/高铁查询
 6. watchOS App（搁置期不做）
