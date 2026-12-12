@@ -42,3 +42,68 @@ it("invokes the node for capture requests", async () => {
   await capturePolicy?.handle({ invokeNode } as never);
   expect(invokeNode).toHaveBeenCalledTimes(1);
 });
+
+function actionPolicy() {
+  const policies = register();
+  return policies.find((policy) => policy.commands.includes("mobile.ui.tap"));
+}
+
+it("requires per-action approval before touch actions reach the node", async () => {
+  const invokeNode = vi.fn().mockResolvedValue({ ok: true });
+  const request = vi.fn().mockResolvedValue({ decision: "allow-once" });
+  const result = await actionPolicy()?.handle({
+    command: "mobile.ui.tap",
+    params: { x: 120, y: 340 },
+    nodeId: "phone-1",
+    approvals: { request },
+    invokeNode,
+  } as never);
+  expect(result).toEqual({ ok: true });
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls[0]?.[0]).toMatchObject({
+    toolName: "mobile.ui.tap",
+    allowedDecisions: ["allow-once", "deny"],
+  });
+  expect(request.mock.calls[0]?.[0]?.title).toContain("Tap at (120, 340)");
+  expect(invokeNode).toHaveBeenCalledTimes(1);
+});
+
+it("does not invoke the node when the operator denies", async () => {
+  const invokeNode = vi.fn().mockResolvedValue({ ok: true });
+  const request = vi.fn().mockResolvedValue({ decision: "deny" });
+  const result = await actionPolicy()?.handle({
+    command: "mobile.ui.setText",
+    params: { text: "hello" },
+    nodeId: "phone-1",
+    approvals: { request },
+    invokeNode,
+  } as never);
+  expect(result).toMatchObject({ ok: false, code: "APPROVAL_DENIED" });
+  expect(invokeNode).not.toHaveBeenCalled();
+});
+
+it("fails closed when no approval channel is available", async () => {
+  const invokeNode = vi.fn().mockResolvedValue({ ok: true });
+  const result = await actionPolicy()?.handle({
+    command: "mobile.ui.swipe",
+    params: { x1: 0, y1: 0, x2: 10, y2: 10 },
+    nodeId: "phone-1",
+    invokeNode,
+  } as never);
+  expect(result).toMatchObject({ ok: false, code: "APPROVAL_UNAVAILABLE" });
+  expect(invokeNode).not.toHaveBeenCalled();
+});
+
+it("fails closed when no operator answers the approval prompt", async () => {
+  const invokeNode = vi.fn().mockResolvedValue({ ok: true });
+  const request = vi.fn().mockResolvedValue({ decision: null });
+  const result = await actionPolicy()?.handle({
+    command: "mobile.ui.tap",
+    params: { x: 1, y: 2 },
+    nodeId: "phone-1",
+    approvals: { request },
+    invokeNode,
+  } as never);
+  expect(result).toMatchObject({ ok: false, code: "APPROVAL_UNAVAILABLE" });
+  expect(invokeNode).not.toHaveBeenCalled();
+});
