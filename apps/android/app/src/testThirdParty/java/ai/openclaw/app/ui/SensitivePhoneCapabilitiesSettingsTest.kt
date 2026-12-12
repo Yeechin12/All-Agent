@@ -11,6 +11,7 @@ import ai.openclaw.app.SecurePrefs
 import ai.openclaw.app.accessibility.AccessibilityComponentController
 import ai.openclaw.app.accessibility.AccessibilityDevActivity
 import ai.openclaw.app.accessibility.OpenClawAccessibilityService
+import ai.openclaw.app.screencontrol.AutoAccessibilityService
 import ai.openclaw.app.bindNodeRuntimeTestFixture
 import ai.openclaw.app.closeNodeRuntimeTestFixture
 import ai.openclaw.app.ui.design.ClawDesignTheme
@@ -174,6 +175,7 @@ class SensitivePhoneCapabilitiesSettingsTest {
     val expected = if (enabled) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
     for (component in listOf(
       ComponentName(app, OpenClawAccessibilityService::class.java),
+      ComponentName(app, AutoAccessibilityService::class.java),
       ComponentName(app, AccessibilityDevActivity::class.java),
     )) {
       assertEquals(expected, app.packageManager.getComponentEnabledSetting(component))

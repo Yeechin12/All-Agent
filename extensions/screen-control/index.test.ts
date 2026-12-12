@@ -6,9 +6,17 @@ const respond = vi.fn();
 
 function register() {
   const registerNodeInvokePolicy = vi.fn();
-  plugin.register(createTestPluginApi({ registerNodeInvokePolicy }));
+  const registerTool = vi.fn();
+  plugin.register(createTestPluginApi({ registerNodeInvokePolicy, registerTool }));
   return registerNodeInvokePolicy.mock.calls.map(([policy]) => policy);
 }
+
+it("registers the screen_capture tool", () => {
+  const registerTool = vi.fn();
+  plugin.register(createTestPluginApi({ registerTool }));
+  expect(registerTool).toHaveBeenCalledTimes(1);
+  expect(registerTool.mock.calls[0]?.[0]?.name).toBe("screen_capture");
+});
 
 beforeEach(() => vi.resetAllMocks());
 

@@ -5,7 +5,7 @@ import Testing
 @testable import OpenClaw
 
 struct HealthSummaryServiceTests {
-    @Test func `authorization requests only the four disclosed summary types`() {
+    @Test func `authorization requests only the seven disclosed summary types`() {
         let identifiers = Set(HealthAuthorization.readTypes.map(\.identifier))
 
         #expect(identifiers == Set([
@@ -13,6 +13,9 @@ struct HealthSummaryServiceTests {
             "HKQuantityTypeIdentifierStepCount",
             "HKCategoryTypeIdentifierSleepAnalysis",
             "HKQuantityTypeIdentifierRestingHeartRate",
+            "HKQuantityTypeIdentifierHeartRateVariabilitySDNN",
+            "HKQuantityTypeIdentifierOxygenSaturation",
+            "HKQuantityTypeIdentifierHeartRate",
         ]))
     }
 
@@ -21,10 +24,37 @@ struct HealthSummaryServiceTests {
         calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
         let now = try #require(ISO8601DateFormatter().date(from: "2026-07-12T18:30:00Z"))
 
-        let today = HealthSummaryService.dateRange(now: now, calendar: calendar)
+        let today = HealthSummaryService.dateRange(now: now, period: .today, calendar: calendar)
 
         #expect(today.end == now)
         #expect(calendar.component(.hour, from: today.start) == 0)
+    }
+
+    @Test func `week and month ranges start at day boundaries`() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-07-12T18:30:00Z"))
+        let startOfToday = calendar.startOfDay(for: now)
+
+        let week = HealthSummaryService.dateRange(now: now, period: .week, calendar: calendar)
+        let month = HealthSummaryService.dateRange(now: now, period: .month, calendar: calendar)
+
+        #expect(week.start == calendar.date(byAdding: .day, value: -6, to: startOfToday))
+        #expect(month.start == calendar.date(byAdding: .day, value: -29, to: startOfToday))
+        #expect(week.end == now)
+        #expect(month.end == now)
+        #expect(HealthSummaryService.dayRanges(period: .week, now: now, calendar: calendar).count == 7)
+        #expect(HealthSummaryService.dayRanges(period: .month, now: now, calendar: calendar).count == 30)
+    }
+
+    @Test func `sleep stage wire keys match the payload contract`() {
+        #expect(HealthSummaryService.sleepStageKey(for: .inBed) == "inBed")
+        #expect(HealthSummaryService.sleepStageKey(for: .asleepUnspecified) == "asleep")
+        #expect(HealthSummaryService.sleepStageKey(for: .awake) == "awake")
+        #expect(HealthSummaryService.sleepStageKey(for: .asleepCore) == "asleepCore")
+        #expect(HealthSummaryService.sleepStageKey(for: .asleepDeep) == "asleepDeep")
+        #expect(HealthSummaryService.sleepStageKey(for: .asleepREM) == "asleepREM")
+        #expect(HealthSummaryService.asleepStageKeys == ["asleep", "asleepCore", "asleepDeep", "asleepREM"])
     }
 
     @Test func `sleep intervals are clipped and merged before aggregation`() throws {

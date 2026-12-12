@@ -100,4 +100,16 @@ class ScreenControlHandlerTest : NodeHandlerRobolectricTest() {
   fun isReady_falseWhenServiceNotBound() {
     assertFalse(handler.isReady())
   }
+
+  @Test
+  fun captureScaledSize_downscalesPreservingAspect() {
+    assertEquals(1080 to 2400, captureScaledSize(1080, 2400, 1080))
+    assertEquals(1080 to 2340, captureScaledSize(1440, 3120, 1080))
+    assertEquals(720 to 1600, captureScaledSize(1080, 2400, 720))
+  }
+
+  @Test
+  fun captureScaledSize_neverUpscales() {
+    assertEquals(720 to 1600, captureScaledSize(720, 1600, 1080))
+  }
 }

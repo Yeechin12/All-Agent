@@ -172,6 +172,27 @@ class InvokeDispatcherTest {
     }
 
   @Test
+  fun screenControlCommands_followGateForAdvertiseAndInvoke() =
+    runTest {
+      var enabled = false
+      val dispatcher = newInvokeDispatcher(screenControlAvailable = { enabled })
+      val commands = listOf("mobile.screen.capture", "mobile.ui.tap", "mobile.ui.swipe", "mobile.ui.setText")
+
+      for (command in commands) {
+        assertFalse(dispatcher.buildInvokeCommands().contains(command))
+        val result = dispatcher.handleInvoke(command, "{}")
+        assertEquals("SCREEN_CONTROL_UNAVAILABLE", result.error?.code)
+      }
+      assertFalse(dispatcher.buildCapabilities().contains("mobileUI"))
+
+      enabled = true
+      for (command in commands) {
+        assertTrue(dispatcher.buildInvokeCommands().contains(command))
+      }
+      assertTrue(dispatcher.buildCapabilities().contains("mobileUI"))
+    }
+
+  @Test
   fun handleInvoke_treatsDebugCommandsAsUnknownOutsideDebugBuilds() =
     runTest {
       val result = newInvokeDispatcher(debugBuild = false).handleInvoke("debug.logs", null)

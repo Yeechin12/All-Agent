@@ -13,6 +13,9 @@ import android.os.Looper
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Accessibility service for computer-use: touch gestures, global actions,
@@ -28,6 +31,11 @@ class AutoAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: AutoAccessibilityService? = null
             private set
+
+        private val _isConnected = MutableStateFlow(false)
+
+        /** True while the service is bound; drives capability broadcast refresh. */
+        val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -35,15 +43,22 @@ class AutoAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        _isConnected.value = true
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            _isConnected.value = false
+        }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            _isConnected.value = false
+        }
         super.onDestroy()
     }
 
