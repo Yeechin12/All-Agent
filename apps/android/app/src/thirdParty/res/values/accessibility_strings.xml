@@ -3,6 +3,6 @@
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
     <string name="accessibility_service_label">OpenClaw UI control</string>
     <string name="accessibility_service_summary">Developer UI observation and control</string>
-    <string name="accessibility_service_description">Allows the third-party OpenClaw build to inspect and control the active app during local development.</string>
+    <string name="accessibility_service_description">Lets OpenClaw read the active app's screen content and control it (taps, swipes, typing) on your behalf, sending screen content to your configured AI provider.</string>
     <string name="accessibility_dev_activity_label">OpenClaw Accessibility Developer</string>
 </resources>

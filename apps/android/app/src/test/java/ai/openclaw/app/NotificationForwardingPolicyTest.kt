@@ -136,6 +136,44 @@ class NotificationForwardingPolicyTest {
   }
 
   @Test
+  fun fromRawValue_unknownOrMissingFailsClosedToAllowlist() {
+    assertEquals(NotificationPackageFilterMode.Allowlist, NotificationPackageFilterMode.fromRawValue(null))
+    assertEquals(NotificationPackageFilterMode.Allowlist, NotificationPackageFilterMode.fromRawValue("bogus"))
+    assertEquals(NotificationPackageFilterMode.Blocklist, NotificationPackageFilterMode.fromRawValue("blocklist"))
+    assertEquals(NotificationPackageFilterMode.Allowlist, NotificationPackageFilterMode.fromRawValue("allowlist"))
+  }
+
+  @Test
+  fun allowsNotificationAction_writeRequiresExplicitAllowlist() {
+    fun policy(mode: NotificationPackageFilterMode, enabled: Boolean = true) =
+      NotificationForwardingPolicy(
+        enabled = enabled,
+        mode = mode,
+        packages = setOf("com.example.app"),
+        quietHoursEnabled = false,
+        quietStart = "22:00",
+        quietEnd = "07:00",
+        maxEventsPerMinute = 20,
+        sessionKey = null,
+      )
+
+    val allowlist = policy(NotificationPackageFilterMode.Allowlist)
+    assertTrue(allowlist.allowsNotificationAction("com.example.app", write = false))
+    assertTrue(allowlist.allowsNotificationAction("com.example.app", write = true))
+    assertFalse(allowlist.allowsNotificationAction("com.other.app", write = false))
+
+    // Blocklist mode is read-only: open allowed, reply/dismiss refused.
+    val blocklist = policy(NotificationPackageFilterMode.Blocklist)
+    assertTrue(blocklist.allowsNotificationAction("com.other.app", write = false))
+    assertFalse(blocklist.allowsNotificationAction("com.other.app", write = true))
+    assertFalse(blocklist.allowsNotificationAction("com.example.app", write = false))
+
+    val disabled = policy(NotificationPackageFilterMode.Allowlist, enabled = false)
+    assertFalse(disabled.allowsNotificationAction("com.example.app", write = false))
+    assertFalse(disabled.allowsNotificationAction("com.example.app", write = true))
+  }
+
+  @Test
   fun isWithinQuietHours_handlesWindowCrossingMidnight() {
     val policy =
       NotificationForwardingPolicy(

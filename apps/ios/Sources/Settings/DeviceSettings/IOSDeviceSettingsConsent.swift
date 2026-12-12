@@ -2,6 +2,20 @@ import Foundation
 import OpenClawKit
 import UIKit
 
+/// Where a consent request originated, named in the prompt so a web dashboard
+/// request is never mistaken for one the user just tapped on this device.
+enum IOSDeviceSettingsConsentSource: Equatable {
+    case thisDevice
+    case webDashboard
+
+    var disclosure: String {
+        switch self {
+        case .thisDevice: String(localized: "Requested on this device.")
+        case .webDashboard: String(localized: "Requested from the web dashboard.")
+        }
+    }
+}
+
 enum IOSDeviceSettingsConsent: Equatable {
     case voiceWake
     case camera
@@ -45,15 +59,33 @@ enum IOSDeviceSettingsConsent: Equatable {
         case .healthSummary:
             String(localized: """
             OpenClaw reads steps, sleep stages, resting heart rate, HRV, blood oxygen, heart rate \
-            zones, and workouts from Apple Health only when a summary is requested. Only the \
-            aggregate leaves this device through OpenClaw to your configured AI provider; raw \
-            samples stay on this device and results may remain in chat history.
+            zones, and workouts from Apple Health only when a summary is requested. A summary can \
+            cover up to the last 30 days as day-by-day trends and includes this device's time zone \
+            identifier. Your agent can request summaries on its own, including on a schedule, \
+            without asking each time. Only the aggregate leaves this device through OpenClaw to \
+            your configured AI provider; raw samples stay on this device and results may remain \
+            in chat history.
             """)
         case .locationAlways:
             String(localized: "OpenClaw can request this device's location even when the app isn’t in use.")
         case .notificationEnrollment:
             String(localized: "Enabling this sends delivery data through OpenClaw's hosted push relay.")
         }
+    }
+
+    func detail(source: IOSDeviceSettingsConsentSource) -> String {
+        self.detail + "\n\n" + source.disclosure
+    }
+
+    /// Native Settings footnote for the Health summaries toggle; mirrors the
+    /// consent disclosure so the standing text never understates the sharing.
+    static var healthSummaryFootnote: String {
+        String(localized: """
+        Shares steps, sleep stages, resting heart rate, HRV, blood oxygen, heart rate zones and \
+        workouts with your agent as day-by-day trends for up to the last 30 days, with this \
+        device's time zone identifier. Your agent can request summaries on its own, including on \
+        a schedule; aggregates go to your configured AI provider and may remain in chat history.
+        """)
     }
 }
 
@@ -62,16 +94,34 @@ final class IOSDeviceSettingsConsentPresenter {
     private var alert: UIAlertController?
     private var continuation: CheckedContinuation<Bool, Never>?
 
-    func confirm(_ consent: IOSDeviceSettingsConsent, from webView: UIView?) async -> Bool {
+    /// A presenter can only show consent while it is on screen in the active
+    /// scene. Presenting from a detached, transitioning, or background
+    /// hierarchy fails silently in UIKit, which would strand the caller.
+    static func canPresent(from presenter: UIViewController) -> Bool {
+        guard !(presenter is UIAlertController),
+              let window = presenter.viewIfLoaded?.window,
+              window.windowScene?.activationState == .foregroundActive
+        else { return false }
+        return !presenter.isBeingDismissed && !presenter.isBeingPresented && !presenter.isMovingFromParent
+    }
+
+    func confirm(
+        _ consent: IOSDeviceSettingsConsent,
+        source: IOSDeviceSettingsConsentSource = .thisDevice,
+        from anchor: UIView?) async -> Bool
+    {
         guard !Task.isCancelled, self.alert == nil,
-              var presenter = webView?.window?.rootViewController
+              var presenter = anchor?.window?.rootViewController
         else { return false }
         while let presented = presenter.presentedViewController {
             presenter = presented
         }
-        guard !presenter.isBeingDismissed else { return false }
+        guard Self.canPresent(from: presenter) else { return false }
         // UIAlertController owns system typography and keyboard-default behavior for native consent.
-        let alert = UIAlertController(title: consent.title, message: consent.detail, preferredStyle: .alert)
+        let alert = UIAlertController(
+            title: consent.title,
+            message: consent.detail(source: source),
+            preferredStyle: .alert)
         let cancel = UIAlertAction(title: String(localized: "Cancel"), style: .cancel) { [weak self, weak alert] _ in
             guard let self, self.alert === alert else { return }
             self.complete(false)
@@ -83,9 +133,26 @@ final class IOSDeviceSettingsConsentPresenter {
         })
         alert.preferredAction = cancel
         self.alert = alert
-        return await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            presenter.present(alert, animated: true)
+        // Cancellation must resolve as a denial: a stranded continuation would
+        // block the serialized device-settings queue behind this prompt.
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+                presenter.present(alert, animated: true) { [weak self, weak alert] in
+                    guard let alert else { return }
+                    guard let self, self.alert === alert else {
+                        // Cancelled while presentation was queued; do not leave
+                        // an orphaned prompt whose actions no longer resolve.
+                        alert.dismiss(animated: false)
+                        return
+                    }
+                    // Presentation finished without attaching: fail closed
+                    // instead of waiting for a tap that can never arrive.
+                    if alert.presentingViewController == nil { self.complete(false) }
+                }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in self?.cancel() }
         }
     }
 

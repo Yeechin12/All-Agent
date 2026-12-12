@@ -6,18 +6,25 @@ import UserNotifications
 @MainActor
 enum IOSDeviceSettingsActions {
     /// Native controls and the WebKit adapter share effects and consent; callers supply live authority.
+    /// `isCurrent` is the caller's authority to commit and must stay true across
+    /// scene changes; `canInitiate` only gates starting a consent or OS prompt
+    /// (foreground, on screen), so an authorized result is never discarded
+    /// because the user locked the device or pulled down Notification Center
+    /// while a prompt was up. Defaults to `isCurrent` for existing callers.
     static func set(
         _ key: DeviceSettingKey,
         value: DeviceSettingValue,
         appModel: NodeAppModel,
         appearanceModel: AppAppearanceModel,
         confirm: @MainActor (IOSDeviceSettingsConsent) async -> Bool,
-        isCurrent: @escaping @MainActor @Sendable () -> Bool) async throws -> Bool
+        isCurrent: @escaping @MainActor @Sendable () -> Bool,
+        canInitiate: (@MainActor @Sendable () -> Bool)? = nil) async throws -> Bool
     {
+        let canInitiate = canInitiate ?? isCurrent
         guard !Task.isCancelled, isCurrent() else { return false }
         let required = IOSDeviceSettingsConsent.required(for: key, value: value, locationMode: self.locationMode)
         if let required {
-            guard await confirm(required) else { return false }
+            guard canInitiate(), await confirm(required) else { return false }
         }
         guard !Task.isCancelled, isCurrent(),
               IOSDeviceSettingsConsent.required(for: key, value: value, locationMode: self.locationMode) == required
@@ -28,7 +35,8 @@ enum IOSDeviceSettingsActions {
             appModel: appModel,
             appearanceModel: appearanceModel,
             confirm: confirm,
-            isCurrent: isCurrent)
+            isCurrent: isCurrent,
+            canInitiate: canInitiate)
     }
 
     private static func apply(
@@ -37,14 +45,18 @@ enum IOSDeviceSettingsActions {
         appModel: NodeAppModel,
         appearanceModel: AppAppearanceModel,
         confirm: @MainActor (IOSDeviceSettingsConsent) async -> Bool,
-        isCurrent: @escaping @MainActor @Sendable () -> Bool) async throws -> Bool
+        isCurrent: @escaping @MainActor @Sendable () -> Bool,
+        canInitiate: @escaping @MainActor @Sendable () -> Bool) async throws -> Bool
     {
         switch (key, value) {
         case let (.appearance, .string(raw)):
             if let preference = AppAppearancePreference(rawValue: raw) { appearanceModel.select(preference) }
         case let (.notificationsEnabled, .boolean(enabled)):
             _ = await self.setNotificationsEnabled(
-                enabled, confirmDisclosure: { await confirm(.notificationEnrollment) }, isCurrent: isCurrent)
+                enabled,
+                confirmDisclosure: { await confirm(.notificationEnrollment) },
+                isCurrent: isCurrent,
+                canInitiate: canInitiate)
         case let (.cameraEnabled, .boolean(enabled)):
             UserDefaults.standard.set(enabled, forKey: "camera.enabled")
             return true
@@ -52,6 +64,9 @@ enum IOSDeviceSettingsActions {
             UserDefaults.standard.set(enabled, forKey: "screen.preventSleep")
         case let (.healthSummaryEnabled, .boolean(enabled)):
             if enabled {
+                // Consent was just granted in the foreground; commit authority
+                // deliberately excludes scene phase so the HealthKit result
+                // survives lock screen / Notification Center during the prompt.
                 try await HealthAuthorization.enable(isCurrent: isCurrent)
             } else {
                 HealthAuthorization.disable()
@@ -78,7 +93,8 @@ enum IOSDeviceSettingsActions {
             return await self.applyLocationMode(
                 mode.nativeMode,
                 appModel: appModel,
-                isCurrent: isCurrent)
+                isCurrent: isCurrent,
+                canInitiate: canInitiate)
         default:
             // Precision is system-owned on iOS; unsupported platform settings only republish current state.
             break
@@ -91,14 +107,17 @@ enum IOSDeviceSettingsActions {
         appModel: NodeAppModel,
         permissions: IOSDeviceSettingsPermissions,
         confirm: @MainActor (IOSDeviceSettingsConsent) async -> Bool,
-        isCurrent: @escaping @MainActor @Sendable () -> Bool) async throws -> Bool
+        isCurrent: @escaping @MainActor @Sendable () -> Bool,
+        canInitiate: (@MainActor @Sendable () -> Bool)? = nil) async throws -> Bool
     {
-        guard !Task.isCancelled, isCurrent() else { return false }
+        let canInitiate = canInitiate ?? isCurrent
+        guard !Task.isCancelled, isCurrent(), canInitiate() else { return false }
         switch permission {
         case .notifications:
             _ = await IOSDeviceSettingsActions.requestNotificationPermission(
                 confirmDisclosure: { await confirm(.notificationEnrollment) },
-                isCurrent: isCurrent)
+                isCurrent: isCurrent,
+                canInitiate: canInitiate)
             return false
         case .location:
             let mode = self.locationMode == .off ? .whileUsing : self.locationMode
@@ -119,9 +138,10 @@ enum IOSDeviceSettingsActions {
     static func applyLocationMode(
         _ mode: OpenClawLocationMode,
         appModel: NodeAppModel,
-        isCurrent: @MainActor () -> Bool = { true }) async -> Bool
+        isCurrent: @MainActor () -> Bool = { true },
+        canInitiate: (@MainActor () -> Bool)? = nil) async -> Bool
     {
-        guard !Task.isCancelled, isCurrent() else { return false }
+        guard !Task.isCancelled, isCurrent(), (canInitiate ?? isCurrent)() else { return false }
         let granted = await appModel.requestLocationPermissions(mode: mode, isCurrent: isCurrent)
         guard granted, !Task.isCancelled, isCurrent() else { return false }
         UserDefaults.standard.set(mode.rawValue, forKey: "location.enabledMode")
@@ -132,8 +152,10 @@ enum IOSDeviceSettingsActions {
         _ enabled: Bool,
         openSettingsWhenDenied: Bool = true,
         confirmDisclosure: @MainActor () async -> Bool,
-        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true }) async -> UNAuthorizationStatus?
+        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
+        canInitiate: (@MainActor @Sendable () -> Bool)? = nil) async -> UNAuthorizationStatus?
     {
+        let canInitiate = canInitiate ?? isCurrent
         guard !Task.isCancelled, isCurrent() else { return nil }
         if !enabled {
             UserDefaults.standard.set(false, forKey: NotificationServingPreference.storageKey)
@@ -142,11 +164,13 @@ enum IOSDeviceSettingsActions {
         }
         guard await self.prepareNotificationEnrollment(
             confirmDisclosure: confirmDisclosure,
-            isCurrent: isCurrent)
+            isCurrent: isCurrent,
+            canInitiate: canInitiate)
         else { return nil }
         let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
         guard !Task.isCancelled, isCurrent() else { return nil }
         if status == .notDetermined {
+            guard canInitiate() else { return nil }
             return await self.authorizeNotifications(isCurrent: isCurrent)
         }
         UserDefaults.standard.set(true, forKey: NotificationServingPreference.storageKey)
@@ -160,20 +184,27 @@ enum IOSDeviceSettingsActions {
     /// Native Settings asks iOS first, then obtains relay consent before enabling enrollment.
     static func activateNativeNotifications(
         confirmDisclosure: @MainActor () async -> Bool,
-        isCurrent: @escaping @MainActor @Sendable () -> Bool) async -> UNAuthorizationStatus?
+        isCurrent: @escaping @MainActor @Sendable () -> Bool,
+        canInitiate: (@MainActor @Sendable () -> Bool)? = nil) async -> UNAuthorizationStatus?
     {
-        guard !Task.isCancelled, isCurrent() else { return nil }
+        let canInitiate = canInitiate ?? isCurrent
+        guard !Task.isCancelled, isCurrent(), canInitiate() else { return nil }
         var status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
         guard !Task.isCancelled, isCurrent() else { return nil }
         if status == .notDetermined {
-            guard let requestedStatus = await authorizeNotifications(
-                enableServing: false, isCurrent: isCurrent)
+            guard canInitiate(),
+                  let requestedStatus = await self.authorizeNotifications(
+                      enableServing: false, isCurrent: isCurrent)
             else { return nil }
             status = requestedStatus
         }
         guard SettingsNotificationStatus(status).allowsNotifications else { return status }
         return await self.setNotificationsEnabled(
-            true, openSettingsWhenDenied: false, confirmDisclosure: confirmDisclosure, isCurrent: isCurrent)
+            true,
+            openSettingsWhenDenied: false,
+            confirmDisclosure: confirmDisclosure,
+            isCurrent: isCurrent,
+            canInitiate: canInitiate)
     }
 
     static func openNotificationSettings() async -> Bool {
@@ -185,12 +216,16 @@ enum IOSDeviceSettingsActions {
 
     static func requestNotificationPermission(
         confirmDisclosure: @MainActor () async -> Bool,
-        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true }) async -> UNAuthorizationStatus?
+        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
+        canInitiate: (@MainActor @Sendable () -> Bool)? = nil) async -> UNAuthorizationStatus?
     {
+        let canInitiate = canInitiate ?? isCurrent
         guard await self.prepareNotificationEnrollment(
             confirmDisclosure: confirmDisclosure,
-            isCurrent: isCurrent)
+            isCurrent: isCurrent,
+            canInitiate: canInitiate)
         else { return nil }
+        guard canInitiate() else { return nil }
         return await self.authorizeNotifications(isCurrent: isCurrent)
     }
 
@@ -204,11 +239,12 @@ enum IOSDeviceSettingsActions {
 
     private static func prepareNotificationEnrollment(
         confirmDisclosure: @MainActor () async -> Bool,
-        isCurrent: @MainActor () -> Bool) async -> Bool
+        isCurrent: @MainActor () -> Bool,
+        canInitiate: @MainActor () -> Bool) async -> Bool
     {
         guard !Task.isCancelled, isCurrent() else { return false }
         if PushBuildConfig.current.usesOpenClawHostedRelay, !PushEnrollmentConsent.disclosureAccepted {
-            guard await confirmDisclosure(), !Task.isCancelled, isCurrent() else { return false }
+            guard canInitiate(), await confirmDisclosure(), !Task.isCancelled, isCurrent() else { return false }
             PushEnrollmentConsent.markDisclosureAccepted()
         }
         return true

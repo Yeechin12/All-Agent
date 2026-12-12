@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import OpenClawKit
+import OSLog
 import UserNotifications
 import WatchKit
 
@@ -110,10 +111,15 @@ import WatchKit
         var voiceTurnState: WatchVoiceTurnState?
         var deferredGatewayPayloads: [DeferredGatewayPayload]?
         var execApprovalTerminalTombstones: [ExecApprovalTerminalTombstone]?
+        var recentDeliveryKeys: [String]?
+        var lastNotifySentAtMs: Int64?
+        var lastNotifyGatewayStableID: String?
     }
 
     private static let persistedStateKey = "watch.inbox.state.v2"
     private static let maxDeferredGatewayPayloads = 32
+    private static let maxRecentDeliveryKeys = 64
+    private static let logger = Logger(subsystem: "ai.openclaw.watch", category: "inbox")
     private static let maxExecApprovalTerminalTombstones = 128
     private static let execApprovalTerminalTombstoneLifetime: TimeInterval = 24 * 60 * 60
     private static let defaultTitle = "OpenClaw"
@@ -159,6 +165,12 @@ import WatchKit
     private var lastExecApprovalSnapshotSentAtMs: Int64?
     private var hasCompletedExecApprovalSnapshotRefreshInSession = false
     private var lastDeliveryKey: String?
+    /// Bounded recent-delivery window: remembering only the last key let an
+    /// A-B-A redelivery repost A and overwrite the newer B.
+    private var recentDeliveryKeys: [String] = []
+    /// Monotonic guard for the displayed notification, scoped to its gateway.
+    private var lastNotifySentAtMs: Int64?
+    private var lastNotifyGatewayStableID: String?
     // Transport completions can outlive their prompt, snapshot, or gateway owner.
     // Keep attempt identities volatile so stale results never replace persisted state.
     private var activeReplyAttempt: (id: UUID, commandId: String)?
@@ -333,7 +345,21 @@ import WatchKit
             title: message.title,
             body: message.body,
             sentAtMs: message.sentAtMs)
-        guard deliveryKey != self.lastDeliveryKey else { return }
+        guard !self.recentDeliveryKeys.contains(deliveryKey) else {
+            Self.logger.notice("watch notify dropped: duplicate delivery")
+            return
+        }
+        // An older copy arriving after a newer notification (cross-transport
+        // reordering, deferred replay) must not overwrite it. The guard is
+        // scoped to one gateway; a different gateway starts a fresh stream.
+        if let sentAtMs = message.sentAtMs,
+           let lastSentAtMs = self.lastNotifySentAtMs,
+           Self.gatewayIDsMatch(message.gatewayStableID, self.lastNotifyGatewayStableID),
+           sentAtMs < lastSentAtMs
+        {
+            Self.logger.notice("watch notify dropped: stale sentAtMs")
+            return
+        }
 
         let normalizedTitle = message.title.isEmpty ? "OpenClaw" : message.title
         self.title = normalizedTitle
@@ -354,6 +380,21 @@ import WatchKit
         self.risk = message.risk
         self.actions = message.actions
         self.lastDeliveryKey = deliveryKey
+        self.recentDeliveryKeys.append(deliveryKey)
+        if self.recentDeliveryKeys.count > Self.maxRecentDeliveryKeys {
+            self.recentDeliveryKeys.removeFirst(
+                self.recentDeliveryKeys.count - Self.maxRecentDeliveryKeys)
+        }
+        if let sentAtMs = message.sentAtMs {
+            if Self.gatewayIDsMatch(message.gatewayStableID, self.lastNotifyGatewayStableID),
+               let lastSentAtMs = self.lastNotifySentAtMs
+            {
+                self.lastNotifySentAtMs = max(lastSentAtMs, sentAtMs)
+            } else {
+                self.lastNotifySentAtMs = sentAtMs
+                self.lastNotifyGatewayStableID = message.gatewayStableID
+            }
+        }
         self.activeReplyAttempt = nil
         self.replyStatus = nil
         self.replyStatusAt = nil
@@ -1074,6 +1115,8 @@ extension WatchInboxStore {
         self.transport = "none"
         self.updatedAt = nil
         self.lastDeliveryKey = nil
+        self.lastNotifySentAtMs = nil
+        self.lastNotifyGatewayStableID = nil
         self.promptId = nil
         self.sessionKey = nil
         self.gatewayStableID = nil
@@ -1265,6 +1308,11 @@ extension WatchInboxStore {
         self.transport = state.transport
         self.updatedAt = state.updatedAt
         self.lastDeliveryKey = state.lastDeliveryKey
+        self.recentDeliveryKeys = Array(
+            (state.recentDeliveryKeys ?? state.lastDeliveryKey.map { [$0] } ?? [])
+                .suffix(Self.maxRecentDeliveryKeys))
+        self.lastNotifySentAtMs = state.lastNotifySentAtMs
+        self.lastNotifyGatewayStableID = state.lastNotifyGatewayStableID
         self.promptId = state.promptId
         self.sessionKey = state.sessionKey
         self.gatewayStableID = state.gatewayStableID
@@ -1392,7 +1440,10 @@ extension WatchInboxStore {
             appCommandStatusText: nil,
             voiceTurnState: voiceTurnState,
             deferredGatewayPayloads: deferredGatewayPayloads,
-            execApprovalTerminalTombstones: execApprovalTerminalTombstones)
+            execApprovalTerminalTombstones: execApprovalTerminalTombstones,
+            recentDeliveryKeys: recentDeliveryKeys,
+            lastNotifySentAtMs: lastNotifySentAtMs,
+            lastNotifyGatewayStableID: lastNotifyGatewayStableID)
         guard let data = try? JSONEncoder().encode(state) else { return }
         self.defaults.set(data, forKey: Self.persistedStateKey)
     }

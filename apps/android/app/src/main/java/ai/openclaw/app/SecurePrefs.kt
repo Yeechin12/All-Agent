@@ -338,7 +338,13 @@ class SecurePrefs(
       remove(installedAppsDisclosureConsentVersionKey)
     }
 
-  fun setAccessibilityControlEnabled(value: Boolean) = _accessibilityControlEnabled.persistBoolean(accessibilityControlEnabledKey, value)
+  fun setAccessibilityControlEnabled(value: Boolean) {
+    // Synchronous commit: component enable/disable happens right after this
+    // write, and an async apply() lost to a process kill could resurrect a
+    // switch the user just turned off (or drop one they just turned on).
+    plainPrefs.edit(commit = true) { putBoolean(accessibilityControlEnabledKey, value) }
+    _accessibilityControlEnabled.value = value
+  }
 
   private fun loadInstalledAppsSharingEnabled(): Boolean {
     val enabled = plainPrefs.getBoolean(installedAppsSharingEnabledKey, false)
@@ -360,7 +366,7 @@ class SecurePrefs(
     val modeRaw = plainPrefs.getString(notificationsForwardingModeKey, null)
     val mode = NotificationPackageFilterMode.fromRawValue(modeRaw)
 
-    val configuredPackages = loadNotificationForwardingPackages()
+    val (configuredPackages, packagesParsed) = loadNotificationForwardingPackagesResult()
     val normalizedAppPackage = appPackageName.trim()
     // Always block OpenClaw's own notifications in blocklist mode to prevent forwarding loops.
     val defaultBlockedPackages =
@@ -386,7 +392,11 @@ class SecurePrefs(
         quietStart != null && quietEnd != null
 
     return NotificationForwardingPolicy(
-      enabled = plainPrefs.getBoolean(notificationsForwardingEnabledKey, defaultNotificationForwardingEnabled),
+      // Fail closed: a corrupt package list must disable forwarding rather
+      // than degrade to an empty blocklist that forwards everything.
+      enabled =
+        packagesParsed &&
+          plainPrefs.getBoolean(notificationsForwardingEnabledKey, defaultNotificationForwardingEnabled),
       mode = mode,
       packages = packages,
       quietHoursEnabled = quietHoursEnabled,
@@ -397,6 +407,10 @@ class SecurePrefs(
       selfPackageName = normalizedAppPackage,
     )
   }
+
+  /** Persisted forwarding flag read straight from disk (separate facades stay current). */
+  internal fun isNotificationForwardingEnabledPersisted(): Boolean =
+    plainPrefs.getBoolean(notificationsForwardingEnabledKey, defaultNotificationForwardingEnabled)
 
   internal fun setNotificationForwardingEnabled(value: Boolean) = _notificationForwardingEnabled.persistBoolean(notificationsForwardingEnabledKey, value)
 
@@ -1053,7 +1067,21 @@ class SecurePrefs(
     plainPrefs.edit { putString(key, encoded) }
   }
 
-  private fun loadNotificationForwardingPackages(): Set<String> = loadStringList(notificationsForwardingPackagesKey).toSet()
+  private fun loadNotificationForwardingPackages(): Set<String> = loadNotificationForwardingPackagesResult().first
+
+  /** Returns the configured packages and whether the stored value parsed cleanly. */
+  private fun loadNotificationForwardingPackagesResult(): Pair<Set<String>, Boolean> {
+    val raw = plainPrefs.getString(notificationsForwardingPackagesKey, null)?.trim()
+    if (raw.isNullOrEmpty()) return emptySet<String>() to true
+    return try {
+      val array = json.parseToJsonElement(raw) as? JsonArray ?: return emptySet<String>() to false
+      array
+        .mapNotNull { it.asStringOrNull()?.trim()?.takeIf(String::isNotEmpty) }
+        .toSet() to true
+    } catch (_: Throwable) {
+      emptySet<String>() to false
+    }
+  }
 
   private fun loadLocationMode(): LocationMode {
     val raw = plainPrefs.getString(locationModeKey, "off")

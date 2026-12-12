@@ -255,6 +255,28 @@ class InvokeDispatcherTest {
     }
 
   @Test
+  fun notificationsCommandsFollowForwardingGate() =
+    runTest {
+      val dispatcher = newInvokeDispatcher(notificationsAvailable = false)
+
+      assertFalse(dispatcher.buildInvokeCommands().contains("notifications.list"))
+      assertFalse(dispatcher.buildInvokeCommands().contains("notifications.actions"))
+      assertFalse(dispatcher.buildCapabilities().contains("notifications"))
+      assertEquals(
+        "NOTIFICATIONS_DISABLED",
+        dispatcher.handleInvoke("notifications.list", null).error?.code,
+      )
+      assertEquals(
+        "NOTIFICATIONS_DISABLED",
+        dispatcher.handleInvoke("notifications.actions", "{}").error?.code,
+      )
+
+      val enabled = newInvokeDispatcher(notificationsAvailable = true)
+      assertTrue(enabled.buildInvokeCommands().contains("notifications.list"))
+      assertTrue(enabled.buildCapabilities().contains("notifications"))
+    }
+
+  @Test
   fun boundHandlerReceivesOpaqueParamsAndPropagatesFailureAndCancellation() =
     runTest {
       val talk = InvokeDispatcherFakeTalkHandler()
@@ -312,6 +334,7 @@ internal fun newInvokeDispatcher(
   mobileUiAvailable: Boolean = false,
   screenControlHandler: ScreenControlHandler = ScreenControlHandler(RuntimeEnvironment.getApplication()),
   screenControlAvailable: () -> Boolean = { false },
+  notificationsAvailable: Boolean = true,
   talkHandler: TalkHandler = InvokeDispatcherFakeTalkHandler(),
   smsSearchPossible: () -> Boolean = { smsFeatureEnabled && smsTelephonyAvailable },
   voiceWakeAvailable: () -> Boolean = { false },
@@ -361,6 +384,7 @@ internal fun newInvokeDispatcher(
     motionPedometerAvailable = { motionPedometerAvailable },
     mobileUiAvailable = { mobileUiAvailable },
     screenControlAvailable = screenControlAvailable,
+    notificationsAvailable = { notificationsAvailable },
     voiceWakeAvailable = voiceWakeAvailable,
   )
 }

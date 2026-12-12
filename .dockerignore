@@ -72,3 +72,8 @@ vendor/
 !apps/shared/OpenClawKit/Sources/OpenClawKit/
 !apps/shared/OpenClawKit/Sources/OpenClawKit/Resources/
 !apps/shared/OpenClawKit/Sources/OpenClawKit/Resources/tool-display.json
+
+# Local source snapshots kept in the repo root; never needed in the image
+# and they bloat the build context by ~28MB.
+p3a-infra-config.tar.gz
+p3b-plugins-cli.tar.gz

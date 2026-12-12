@@ -1,5 +1,7 @@
 package ai.openclaw.app.node
 
+import ai.openclaw.app.NotificationForwardingPolicy
+import ai.openclaw.app.NotificationPackageFilterMode
 import ai.openclaw.app.gateway.InvokeResult
 import android.content.Context
 import kotlinx.coroutines.test.runTest
@@ -32,6 +34,7 @@ class NotificationsHandlerTest {
             notifications = emptyList(),
           ),
         )
+      provider.policy = provider.policy.copy(enabled = false)
       val handler = provider.handler(appContext())
 
       val result = handler.handleNotificationsList(null)
@@ -40,6 +43,7 @@ class NotificationsHandlerTest {
       assertNull(result.error)
       val payload = parsePayload(result)
       assertFalse(payload.getValue("enabled").jsonPrimitive.boolean)
+      assertFalse(payload.getValue("forwardingEnabled").jsonPrimitive.boolean)
       assertFalse(payload.getValue("connected").jsonPrimitive.boolean)
       assertEquals(0, payload.getValue("count").jsonPrimitive.int)
       assertEquals(0, payload.getValue("notifications").jsonArray.size)
@@ -251,6 +255,80 @@ class NotificationsHandlerTest {
     }
 
   @Test
+  fun notificationsList_filtersPackagesOutsidePolicy() =
+    runTest {
+      val other = sampleEntry("n9").copy(packageName = "com.bank.app")
+      val provider =
+        FakeNotificationsStateProvider(
+          DeviceNotificationSnapshot(
+            enabled = true,
+            connected = true,
+            notifications = listOf(sampleEntry("n1"), other),
+          ),
+        )
+      val handler = provider.handler(appContext())
+
+      val payload = parsePayload(handler.handleNotificationsList(null))
+
+      assertEquals(1, payload.getValue("count").jsonPrimitive.int)
+      assertEquals(
+        "com.example.app",
+        payload.getValue("notifications").jsonArray[0].jsonObject.getValue("packageName").jsonPrimitive.content,
+      )
+    }
+
+  @Test
+  fun notificationsActions_blocklistModeRefusesReplyAndDismiss() =
+    runTest {
+      val provider =
+        FakeNotificationsStateProvider(
+          DeviceNotificationSnapshot(
+            enabled = true,
+            connected = true,
+            notifications = listOf(sampleEntry("n2")),
+          ),
+        )
+      provider.policy =
+        provider.policy.copy(mode = NotificationPackageFilterMode.Blocklist, packages = emptySet())
+      val handler = provider.handler(appContext())
+
+      val reply = handler.handleNotificationsActions("""{"key":"n2","action":"reply","replyText":"hi"}""")
+      assertFalse(reply.ok)
+      assertEquals("NOTIFICATIONS_FORBIDDEN", reply.error?.code)
+
+      val dismiss = handler.handleNotificationsActions("""{"key":"n2","action":"dismiss"}""")
+      assertFalse(dismiss.ok)
+      assertEquals("NOTIFICATIONS_FORBIDDEN", dismiss.error?.code)
+      assertEquals(0, provider.actionRequests)
+
+      // Open stays available in blocklist mode.
+      val open = handler.handleNotificationsActions("""{"key":"n2","action":"open"}""")
+      assertTrue(open.ok)
+      assertEquals(1, provider.actionRequests)
+    }
+
+  @Test
+  fun notificationsActions_forwardingDisabledRefusesActions() =
+    runTest {
+      val provider =
+        FakeNotificationsStateProvider(
+          DeviceNotificationSnapshot(
+            enabled = true,
+            connected = true,
+            notifications = listOf(sampleEntry("n2")),
+          ),
+        )
+      provider.policy = provider.policy.copy(enabled = false)
+      val handler = provider.handler(appContext())
+
+      val result = handler.handleNotificationsActions("""{"key":"n2","action":"open"}""")
+
+      assertFalse(result.ok)
+      assertEquals("NOTIFICATIONS_FORBIDDEN", result.error?.code)
+      assertEquals(0, provider.actionRequests)
+    }
+
+  @Test
   fun sanitizeNotificationTextReturnsNullForBlankInput() {
     assertNull(sanitizeNotificationText(null))
     assertNull(sanitizeNotificationText("    "))
@@ -308,6 +386,17 @@ class NotificationsHandlerTest {
 
 private class FakeNotificationsStateProvider(
   private val snapshot: DeviceNotificationSnapshot,
+  var policy: NotificationForwardingPolicy =
+    NotificationForwardingPolicy(
+      enabled = true,
+      mode = NotificationPackageFilterMode.Allowlist,
+      packages = setOf("com.example.app"),
+      quietHoursEnabled = false,
+      quietStart = "22:00",
+      quietEnd = "07:00",
+      maxEventsPerMinute = 20,
+      sessionKey = null,
+    ),
 ) {
   var rebindRequests: Int = 0
     private set
@@ -326,5 +415,6 @@ private class FakeNotificationsStateProvider(
         lastAction = request
         actionResult
       },
+      readPolicy = { policy },
     )
 }

@@ -1037,11 +1037,6 @@ private fun NotificationSettingsScreen(
     listenerEnabled = DeviceNotificationListenerService.isAccessEnabled(context)
   }
 
-  val notificationPermissionLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-      viewModel.setNotificationForwardingEnabled(granted && DeviceNotificationListenerService.isAccessEnabled(context))
-    }
-
   fun setForwarding(checked: Boolean) {
     if (!checked) {
       viewModel.setNotificationForwardingEnabled(false)
@@ -1052,11 +1047,10 @@ private fun NotificationSettingsScreen(
       openNotificationListenerSettings(context)
       return
     }
-    if (Build.VERSION.SDK_INT >= 33 && !context.hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
-      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-    } else {
-      viewModel.setNotificationForwardingEnabled(true)
-    }
+    // Forwarding only needs listener access. POST_NOTIFICATIONS (showing
+    // OpenClaw's own notifications) must not gate it: users who decline
+    // being notified themselves can still forward other apps' alerts.
+    viewModel.setNotificationForwardingEnabled(true)
   }
 
   SettingsDetailFrame(subtitle = nativeString("Choose what reaches OpenClaw."), route = SettingsRoute.Notifications, onBack = onBack) {

@@ -67,8 +67,7 @@ struct LocalDeviceSettingsScreen: View {
                             "Health summaries",
                             key: .healthSummaryEnabled,
                             value: snapshot.capabilities?.healthSummaryEnabled)
-                        SettingsFootnote(
-                            verbatim: "Shares steps, sleep stages, resting heart rate, HRV, blood oxygen, heart rate zones and workouts with your agent.")
+                        SettingsFootnote(verbatim: IOSDeviceSettingsConsent.healthSummaryFootnote)
                     }
                 } header: {
                     SettingsSectionTitle("Agent access")
@@ -91,7 +90,9 @@ struct LocalDeviceSettingsScreen: View {
         .onAppear { self.isVisible = true }
         .onDisappear {
             self.isVisible = false
-            self.actionTask?.cancel()
+            // Do not cancel the action: once the user authorized a prompt, its
+            // result must commit even if this screen goes away meanwhile.
+            // A still-pending consent prompt is retired instead.
             self.consent.cancel()
         }
         .onChange(of: self.scenePhase) { _, phase in
@@ -130,8 +131,7 @@ struct LocalDeviceSettingsScreen: View {
                     "Health summaries",
                     key: .healthSummaryEnabled,
                     value: snapshot.capabilities?.healthSummaryEnabled)
-                SettingsFootnote(
-                    verbatim: "Shares steps, sleep stages, resting heart rate, HRV, blood oxygen, heart rate zones and workouts with your agent.")
+                SettingsFootnote(verbatim: IOSDeviceSettingsConsent.healthSummaryFootnote)
             }
         } header: {
             SettingsSectionTitle("Device")
@@ -295,7 +295,12 @@ struct LocalDeviceSettingsScreen: View {
         self.errorText = nil
         self.actionTask = Task { @MainActor in
             defer { self.actionTask = nil }
-            let isCurrent: @MainActor @Sendable () -> Bool = {
+            // Scene phase and visibility gate only starting a prompt; the
+            // local owner has no revocable authority, so commit validity
+            // does not depend on them (lock screen, Notification Center, or
+            // switching away mid-prompt must not discard an authorized result).
+            let isCurrent: @MainActor @Sendable () -> Bool = { true }
+            let canInitiate: @MainActor @Sendable () -> Bool = {
                 self.isVisible && self.scenePhase == .active
             }
             let confirm: @MainActor (IOSDeviceSettingsConsent) async -> Bool = {
@@ -311,15 +316,17 @@ struct LocalDeviceSettingsScreen: View {
                         appModel: self.appModel,
                         appearanceModel: self.appearanceModel,
                         confirm: confirm,
-                        isCurrent: isCurrent)
+                        isCurrent: isCurrent,
+                        canInitiate: canInitiate)
                 case let .requestPermission(permission):
                     let changed = try await IOSDeviceSettingsActions.requestPermission(
                         permission,
                         appModel: self.appModel,
                         permissions: self.permissions,
                         confirm: confirm,
-                        isCurrent: isCurrent)
-                    registrationChanged = changed && !Task.isCancelled && isCurrent()
+                        isCurrent: isCurrent,
+                        canInitiate: canInitiate)
+                    registrationChanged = changed && !Task.isCancelled
                 case .openSystemSettings:
                     guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
                     await UIApplication.shared.open(url)
@@ -332,7 +339,7 @@ struct LocalDeviceSettingsScreen: View {
                 }
                 self.refreshID = UUID()
             } catch is CancellationError {
-                // Leaving the native screen retires unfinished permission work.
+                // A retired consent prompt or cancelled prompt work; nothing committed.
             } catch {
                 self.errorText = String(localized: "Couldn’t update device settings. Try again.")
             }

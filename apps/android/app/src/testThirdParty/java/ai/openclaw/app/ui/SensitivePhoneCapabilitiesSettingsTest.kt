@@ -113,7 +113,7 @@ class SensitivePhoneCapabilitiesSettingsTest {
     capture()
     for (label in listOf(
       "Allow control of other apps?",
-      "Enabling lets OpenClaw observe and control other apps' screens when armed. Android accessibility access is required.",
+      "Enabling lets OpenClaw view other apps' screens (including screenshots sent to your configured AI provider) and tap, swipe, and type on your behalf. In Android Accessibility settings, turn on both entries: 'All-Agent' and 'OpenClaw UI control'.",
       "Enable and Open Settings",
       "Not Now",
     )) {

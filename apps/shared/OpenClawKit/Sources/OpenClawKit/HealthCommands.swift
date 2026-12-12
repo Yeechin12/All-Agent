@@ -13,8 +13,20 @@ public enum OpenClawHealthSummaryPeriod: String, Codable, Sendable, CaseIterable
 public struct OpenClawHealthSummaryParams: Codable, Sendable, Equatable {
     public var period: OpenClawHealthSummaryPeriod
 
-    public init(period: OpenClawHealthSummaryPeriod) {
+    public init(period: OpenClawHealthSummaryPeriod = .today) {
         self.period = period
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case period
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Missing period defaults to today; an invalid value still throws.
+        self.period = try container.decodeIfPresent(
+            OpenClawHealthSummaryPeriod.self,
+            forKey: .period) ?? .today
     }
 }
 
@@ -65,6 +77,10 @@ public struct OpenClawHealthSummaryPayload: Codable, Sendable, Equatable {
     /// Zone thresholds are anchored to the measured resting heart rate; see
     /// HealthSummaryService for the band definitions.
     public var heartRateZoneMinutes: [String: Int]?
+    /// Where the heart-rate zone anchor came from: "period" when the period's
+    /// own resting heart rate anchored the zones, "recent7Days" when the
+    /// trailing 7-day resting average was used because the period had none.
+    public var heartRateZoneAnchorSource: String?
     /// Per-day series (stepCount / sleepDurationMinutes / restingHeartRateBpm /
     /// hrvMs) for the requested period. Today returns a single point.
     public var daily: [OpenClawHealthDailyPoint]?
@@ -83,6 +99,7 @@ public struct OpenClawHealthSummaryPayload: Codable, Sendable, Equatable {
         oxygenSaturationPercent: Double? = nil,
         sleepStageMinutes: [String: Int]? = nil,
         heartRateZoneMinutes: [String: Int]? = nil,
+        heartRateZoneAnchorSource: String? = nil,
         daily: [OpenClawHealthDailyPoint]? = nil)
     {
         self.period = period
@@ -98,6 +115,7 @@ public struct OpenClawHealthSummaryPayload: Codable, Sendable, Equatable {
         self.oxygenSaturationPercent = oxygenSaturationPercent
         self.sleepStageMinutes = sleepStageMinutes
         self.heartRateZoneMinutes = heartRateZoneMinutes
+        self.heartRateZoneAnchorSource = heartRateZoneAnchorSource
         self.daily = daily
     }
 }

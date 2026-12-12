@@ -23,8 +23,12 @@ enum class NotificationPackageFilterMode(
   ;
 
   companion object {
-    /** Parses persisted filter mode text, defaulting to blocklist for safer forwarding. */
-    fun fromRawValue(raw: String?): NotificationPackageFilterMode = entries.firstOrNull { it.rawValue == raw?.trim()?.lowercase() } ?: Blocklist
+    /**
+     * Parses persisted filter mode text. Unknown or missing values fail closed
+     * to allowlist (empty allowlist forwards nothing) instead of blocklist,
+     * which would forward every package except the configured ones.
+     */
+    fun fromRawValue(raw: String?): NotificationPackageFilterMode = entries.firstOrNull { it.rawValue == raw?.trim()?.lowercase() } ?: Allowlist
   }
 }
 
@@ -53,6 +57,21 @@ internal fun NotificationForwardingPolicy.allowsPackage(packageName: String): Bo
     NotificationPackageFilterMode.Allowlist -> packages.contains(normalized)
     NotificationPackageFilterMode.Blocklist -> !packages.contains(normalized)
   }
+}
+
+/**
+ * Whether a gateway notification action may touch [packageName].
+ * Read/open actions follow the forwarding policy; write actions (reply,
+ * dismiss) additionally require the package to be explicitly allowlisted so
+ * blocklist mode stays read-only.
+ */
+internal fun NotificationForwardingPolicy.allowsNotificationAction(
+  packageName: String,
+  write: Boolean,
+): Boolean {
+  if (!enabled) return false
+  if (!allowsPackage(packageName)) return false
+  return !write || mode == NotificationPackageFilterMode.Allowlist
 }
 
 /** Returns true for both same-day and overnight quiet-hour windows. */

@@ -1,7 +1,9 @@
 package ai.openclaw.app.node
 
+import ai.openclaw.app.NodeApp
 import ai.openclaw.app.NotificationBurstLimiter
 import ai.openclaw.app.SecurePrefs
+import ai.openclaw.app.allowsNotificationAction
 import ai.openclaw.app.allowsPackage
 import ai.openclaw.app.isWithinQuietHours
 import ai.openclaw.app.takeUtf16Safe
@@ -54,6 +56,7 @@ data class DeviceNotificationEntry(
   val postTimeMs: Long,
   val isOngoing: Boolean,
   val isClearable: Boolean,
+  val isGroupSummary: Boolean = false,
 )
 
 internal fun DeviceNotificationEntry.toJsonObject(): JsonObject =
@@ -161,24 +164,37 @@ class DeviceNotificationListenerService : NotificationListenerService() {
   private val securePrefs by lazy { SecurePrefs(applicationContext) }
   private val forwardingLimiter = NotificationBurstLimiter()
 
+  // Last forwarded content hash per notification key, for update dedupe.
+  private val lastForwardedHashByKey = HashMap<String, Int>()
+
   override fun onListenerConnected() {
     super.onListenerConnected()
     activeService = this
     DeviceNotificationStore.setConnected(true)
     refreshActiveNotifications()
+    // Cold process: the system may bind this listener before any UI creates
+    // the runtime, leaving the event sink null and events silently dropped.
+    // Forwarding was explicitly enabled by the user, so start the background
+    // runtime now; its init registers the sink.
+    if (nodeEventSink == null && securePrefs.isNotificationForwardingEnabledPersisted()) {
+      runCatching { (applicationContext as? NodeApp)?.ensureBackgroundRuntime() }
+    }
   }
 
   override fun onListenerDisconnected() {
+    // Identity check: a stale instance disconnecting after a new instance
+    // connected must not clear the new instance's state.
     if (activeService === this) {
       activeService = null
+      DeviceNotificationStore.setConnected(false)
     }
-    DeviceNotificationStore.setConnected(false)
     super.onListenerDisconnected()
   }
 
   override fun onDestroy() {
     if (activeService === this) {
       activeService = null
+      DeviceNotificationStore.setConnected(false)
     }
     super.onDestroy()
   }
@@ -189,7 +205,9 @@ class DeviceNotificationListenerService : NotificationListenerService() {
     if (!isGatewayVisibleNotification(packageName, posted.packageName)) return
     val entry = posted.toEntry()
     DeviceNotificationStore.upsert(entry)
-    rememberRecentPackage(entry.packageName)
+    if (securePrefs.isNotificationForwardingEnabledPersisted()) {
+      rememberRecentPackage(entry.packageName)
+    }
     val payload = notificationChangedPayload(entry) ?: return
     emitNotificationsChanged(payload)
   }
@@ -202,7 +220,7 @@ class DeviceNotificationListenerService : NotificationListenerService() {
       return
     }
     DeviceNotificationStore.remove(key)
-    rememberRecentPackage(removed.packageName)
+    lastForwardedHashByKey.remove(key)
     if (removed.packageName == packageName) {
       return
     }
@@ -246,10 +264,38 @@ class DeviceNotificationListenerService : NotificationListenerService() {
     if (policy.isWithinQuietHours(nowEpochMs = nowEpochMs)) {
       return null
     }
-    // Apply burst limits after package/quiet-hour filters so blocked notifications do not consume quota.
-    if (!forwardingLimiter.allow(nowEpochMs, policy.maxEventsPerMinute)) {
-      return null
+    if (change == "posted") {
+      // Group summaries duplicate their children and ongoing notifications
+      // (music, navigation) update constantly; neither is a new alert, and
+      // forwarding them starves real messages of burst quota.
+      if (entry.isGroupSummary || entry.isOngoing) {
+        return null
+      }
+      val contentHash =
+        listOf(entry.title, entry.text, entry.subText).hashCode()
+      if (lastForwardedHashByKey[entry.key] == contentHash) {
+        return null
+      }
+      // No sink yet (cold process): drop without consuming quota. The
+      // listener-connected path starts the background runtime, so this is
+      // only a backstop for the brief window before the sink registers.
+      if (nodeEventSink == null) {
+        runCatching { (applicationContext as? NodeApp)?.ensureBackgroundRuntime() }
+        if (nodeEventSink == null) {
+          return null
+        }
+      }
+      // Apply burst limits after package/quiet-hour filters so blocked notifications do not consume quota.
+      if (!forwardingLimiter.allow(nowEpochMs, policy.maxEventsPerMinute)) {
+        return null
+      }
+      if (lastForwardedHashByKey.size > 512) {
+        lastForwardedHashByKey.clear()
+      }
+      lastForwardedHashByKey[entry.key] = contentHash
     }
+    // Removed events bypass the burst limiter: they carry no content and
+    // must not eat the quota real alerts need.
     return buildJsonObject {
       put("change", JsonPrimitive(change))
       put("key", JsonPrimitive(entry.key))
@@ -267,15 +313,15 @@ class DeviceNotificationListenerService : NotificationListenerService() {
   }
 
   private fun refreshActiveNotifications() {
+    val active = runCatching { activeNotifications }.getOrNull() ?: return
+    // A failed/null read must not wipe the mirrored store into a false
+    // "no notifications" snapshot; keep the last known entries instead.
     val entries =
-      runCatching {
-        activeNotifications
-          ?.asSequence()
-          ?.filter { isGatewayVisibleNotification(packageName, it.packageName) }
-          ?.mapNotNull { it.toEntry() }
-          ?.toList()
-          ?: emptyList()
-      }.getOrElse { emptyList() }
+      active
+        .asSequence()
+        .filter { isGatewayVisibleNotification(packageName, it.packageName) }
+        .map { it.toEntry() }
+        .toList()
     DeviceNotificationStore.replace(entries)
   }
 
@@ -298,6 +344,7 @@ class DeviceNotificationListenerService : NotificationListenerService() {
       postTimeMs = postTime,
       isOngoing = isOngoing,
       isClearable = isClearable,
+      isGroupSummary = notification.flags and Notification.FLAG_GROUP_SUMMARY != 0,
     )
   }
 
@@ -337,11 +384,25 @@ class DeviceNotificationListenerService : NotificationListenerService() {
     fun snapshot(
       context: Context,
       enabled: Boolean = isAccessEnabled(context),
-    ): DeviceNotificationSnapshot =
-      DeviceNotificationStore.snapshot(
+    ): DeviceNotificationSnapshot {
+      if (!enabled) {
+        // Listener access revoked: forget recent-package suggestions too.
+        clearRecentPackages(context)
+      } else {
+        // Calibrate against the live active set so list never serves a
+        // stale empty mirror after process restart or missed callbacks.
+        activeService?.refreshActiveNotifications()
+      }
+      return DeviceNotificationStore.snapshot(
         enabled = enabled,
         appPackageName = context.packageName,
       )
+    }
+
+    /** Forgets recent-package suggestions (forwarding off or access revoked). */
+    fun clearRecentPackages(context: Context) {
+      recentPackagesPrefs(context).edit { remove(recentPackagesPref) }
+    }
 
     /** Asks Android to rebind the listener after settings grant access but callbacks have not arrived. */
     fun requestServiceRebind(context: Context) {
@@ -396,6 +457,17 @@ class DeviceNotificationListenerService : NotificationListenerService() {
             isGatewayVisibleNotification(packageName, it.packageName)
         }
         ?: return notificationActionError("NOTIFICATION_NOT_FOUND", "notification key not found")
+    val policy = securePrefs.getNotificationForwardingPolicy(appPackageName = packageName)
+    if (!policy.allowsNotificationAction(
+        sbn.packageName,
+        write = request.kind != NotificationActionKind.Open,
+      )
+    ) {
+      return notificationActionError(
+        "NOTIFICATIONS_FORBIDDEN",
+        "notification actions require forwarding enabled for this app; reply/dismiss require allowlist mode",
+      )
+    }
     if (actionRequiresClearableNotification(request.kind) && !sbn.isClearable) {
       return notificationActionError("NOTIFICATION_NOT_CLEARABLE", "notification is ongoing or protected")
     }

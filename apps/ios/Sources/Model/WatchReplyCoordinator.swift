@@ -297,7 +297,7 @@ final class WatchReplyCoordinator {
             return
         }
         guard let route = await self.gateway.currentRoute(ifGatewayID: command.context.gatewayStableID) else { return }
-        let deadline = Date().addingTimeInterval(75)
+        let fastDeadline = Date().addingTimeInterval(75)
         let observation = await transport.waitForRunCompletion(runId: runID, timeoutMs: 60000, ifCurrentRoute: route)
         if case let .terminal(.failed(message)) = observation {
             await self.finish(entry, outcome: .failed(
@@ -305,9 +305,19 @@ final class WatchReplyCoordinator {
                 message: OpenClawWatchChatDeliveryCodec.boundedReplyText(message)))
             return
         }
+        // A run that outlives the fast observation window must not strand
+        // the entry in .accepted: keep rechecking history with backoff
+        // until the reply lands or the command expires. Route loss returns
+        // and the reconnect resume restarts observation.
+        let expiresAtMs = entry.expiresAtMs ?? command.expiresAtMs
         var inputRunIDs: [String]? = [runID]
-        repeat {
-            guard !self.stopped, !Task.isCancelled, await self.gateway.currentRoute() == route else { return }
+        var backoffAttempt = 0
+        while !self.stopped, !Task.isCancelled {
+            guard WatchMessagingPayloadCodec.nowMs() < expiresAtMs else {
+                GatewayDiagnostics.log("watch chat reply observation expired without a reply")
+                return
+            }
+            guard await self.gateway.currentRoute() == route else { return }
             do {
                 let history = try await transport.requestHistory(
                     sessionKey: command.context.deliverySessionKey,
@@ -333,10 +343,29 @@ final class WatchReplyCoordinator {
                     continue
                 }
             }
-            guard Date() < deadline else { return }
-            try? await Task.sleep(for: .seconds(1))
-        } while !Task.isCancelled
+            let delaySeconds: Double
+            if Date() < fastDeadline {
+                delaySeconds = 1
+            } else {
+                delaySeconds = Self.observationBackoffSeconds(attempt: backoffAttempt)
+                backoffAttempt += 1
+            }
+            // Never sleep past expiry; wake to log the terminal give-up.
+            let remainingSeconds = Double(expiresAtMs - WatchMessagingPayloadCodec.nowMs()) / 1000
+            guard remainingSeconds > 0 else { continue }
+            do {
+                try await Task.sleep(for: .seconds(min(delaySeconds, remainingSeconds)))
+            } catch {
+                return
+            }
+        }
         // No observed reply is not failure or permission to execute the accepted command again.
+    }
+
+    /// 5s doubling to a 5-minute cap: a long-running agent turn is rechecked
+    /// promptly at first without polling history for its whole lifetime.
+    static func observationBackoffSeconds(attempt: Int) -> Double {
+        min(5 * pow(2, Double(max(0, attempt))), 300)
     }
 
     private func finish(_ entry: OpenClawWatchMessageEntry, outcome: OpenClawWatchChatDeliveryOutcome) async {

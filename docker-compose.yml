@@ -66,9 +66,19 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "${OPENCLAW_GATEWAY_PORT:-18789}:18789"
-      - "${OPENCLAW_BRIDGE_PORT:-18790}:18790"
-      - "${OPENCLAW_MSTEAMS_PORT:-3978}:3978"
+      # Bind to loopback by default: publishing on 0.0.0.0 would expose the
+      # Gateway (token auth only) on every interface, including a public IP,
+      # even when the intent is Tailscale-only access. For tailnet access,
+      # change 127.0.0.1 to this host's Tailscale IP (100.x.x.x); for LAN
+      # access use the LAN IP. Only use 0.0.0.0 behind a firewall/TLS proxy.
+      - "127.0.0.1:${OPENCLAW_GATEWAY_PORT:-18789}:18789"
+      # Bridge port: uncomment only if a client actually needs it, and keep
+      # the same loopback/tailnet binding as above.
+      # - "127.0.0.1:${OPENCLAW_BRIDGE_PORT:-18790}:18790"
+      # MSTeams webhook port: uncomment only when running the MSTeams
+      # channel; it must be reachable by Microsoft, so front it with a TLS
+      # reverse proxy instead of publishing it bare.
+      # - "127.0.0.1:${OPENCLAW_MSTEAMS_PORT:-3978}:3978"
     init: true
     restart: unless-stopped
     command:

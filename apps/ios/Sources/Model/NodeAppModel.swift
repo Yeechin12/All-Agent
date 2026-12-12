@@ -747,6 +747,7 @@ final class NodeAppModel {
     var pendingWatchExecApprovalRecoveryPushes: [ApprovalNotificationPrompt] = []
     var pendingExecApprovalResolvedPushes: [ApprovalNotificationPrompt] = []
     private var pendingWatchExecApprovalResolutions: [WatchExecApprovalResolveEvent] = []
+    @ObservationIgnored private var watchAppCommandAdmissionGate = WatchAppCommandAdmissionGate()
     private var pendingForegroundActionDrainInFlight = false
     private var pendingForegroundActionDrainRequested = false
     private var completedPendingForegroundActionIDsByGateway: [String: Set<String>] = [:]
@@ -1322,9 +1323,10 @@ final class NodeAppModel {
             Task { @MainActor in self?.rejectLegacyWatchChat() }
         }
         self.watchMessagingService.setExecApprovalResolveHandler { [weak self] event in
-            Task { @MainActor in
-                _ = await self?.handleWatchExecApprovalResolve(event)
-            }
+            // Admission ACK boundary: persist the decision in the pending
+            // queue before returning; resolution itself runs afterwards.
+            guard let self else { throw WatchMessagingError.admissionUnavailable }
+            try await self.admitWatchExecApprovalResolve(event)
         }
         self.watchMessagingService.setExecApprovalSnapshotRequestHandler { [weak self] event in
             Task { @MainActor in
@@ -1346,9 +1348,8 @@ final class NodeAppModel {
             }
         }
         self.watchMessagingService.setAppCommandHandler { [weak self] event in
-            Task { @MainActor in
-                await self?.handleWatchAppCommand(event)
-            }
+            guard let self else { throw WatchMessagingError.admissionUnavailable }
+            await self.handleWatchAppCommand(event)
         }
 
         self.voiceWake.configure { [weak self] cmd in
@@ -5873,7 +5874,8 @@ extension NodeAppModel {
         }
     }
 
-    private func persistWatchExecApprovalBridgeState() {
+    @discardableResult
+    private func persistWatchExecApprovalBridgeState(synchronize: Bool = false) -> Bool {
         self.pruneExpiredWatchExecApprovalPrompts()
         let approvals = self.watchExecApprovalPromptsByID.values.sorted(by: Self.watchExecApprovalPromptSortsBefore)
         let pendingApprovalPushes = self.pendingWatchExecApprovalRecoveryPushes
@@ -5895,9 +5897,15 @@ extension NodeAppModel {
                 pendingResolvedPushes: pendingResolvedPushes,
                 pendingResolutions: pendingWatchExecApprovalResolutions))
         else {
-            return
+            return false
         }
         UserDefaults.standard.set(data, forKey: Self.watchExecApprovalBridgeStateKey)
+        if synchronize {
+            // Admission custody must survive suspension/kill right after the
+            // ACK, so force the defaults write out before returning.
+            UserDefaults.standard.synchronize()
+        }
+        return true
     }
 
     private func pruneExpiredWatchExecApprovalPrompts() {
@@ -6512,16 +6520,42 @@ extension NodeAppModel {
     }
 
     private func handleWatchAppCommand(_ event: WatchAppCommandEvent) async {
+        // Returning ACKs admission, so TTL/duplicate/gateway decisions and
+        // the command itself settle here; snapshot sync runs afterwards and
+        // must not delay (or lose) the ACK.
+        switch self.watchAppCommandAdmissionGate.admit(
+            event,
+            nowMs: WatchMessagingPayloadCodec.nowMs())
+        {
+        case .duplicate:
+            GatewayDiagnostics.log(
+                "watch app command dropped: duplicate commandId=\(event.commandId) "
+                    + "command=\(event.command.rawValue)")
+            self.scheduleWatchAppSnapshotSync(reason: "watch_command_duplicate")
+            return
+        case .expired:
+            GatewayDiagnostics.log(
+                "watch app command dropped: expired commandId=\(event.commandId) "
+                    + "command=\(event.command.rawValue) sentAtMs=\(event.sentAtMs ?? -1)")
+            self.scheduleWatchAppSnapshotSync(reason: "watch_command_expired")
+            return
+        case .admit:
+            break
+        }
         if event.command != .sendChat,
            !self.watchAppCommandTargetsCurrentGatewayIfTagged(event)
         {
             GatewayDiagnostics.log("watch app command skipped: stale gateway target")
-            await self.syncWatchAppSnapshot(reason: "watch_command_stale_gateway", includeChat: true)
+            self.scheduleWatchAppSnapshotSync(reason: "watch_command_stale_gateway")
             return
         }
         switch event.command {
         case .refresh:
-            await self.flushQueuedWatchMessagesIfAvailable()
+            Task { @MainActor [weak self] in
+                await self?.flushQueuedWatchMessagesIfAvailable()
+                await self?.syncWatchAppSnapshot(reason: "watch_command_refresh", includeChat: true)
+            }
+            return
         case .openChat:
             self.openChat(sessionKey: event.sessionKey ?? self.chatSessionKey)
         case .sendChat:
@@ -6534,9 +6568,13 @@ extension NodeAppModel {
         case .stopTalk:
             self.setTalkEnabled(false)
         }
-        await self.syncWatchAppSnapshot(
-            reason: "watch_command_\(event.command.rawValue)",
-            includeChat: true)
+        self.scheduleWatchAppSnapshotSync(reason: "watch_command_\(event.command.rawValue)")
+    }
+
+    private func scheduleWatchAppSnapshotSync(reason: String) {
+        Task { @MainActor [weak self] in
+            await self?.syncWatchAppSnapshot(reason: reason, includeChat: true)
+        }
     }
 
     func watchMessageJournal() async throws -> OpenClawWatchMessageJournal {
@@ -7097,6 +7135,31 @@ extension NodeAppModel {
         return pushes
     }
 
+    /// Admission boundary for a Watch approval decision: the event is
+    /// owner-scoped, enqueued in the persisted pending queue, and flushed
+    /// to disk before this returns, so the transport ACK that follows means
+    /// the phone has custody even if it is suspended or killed next.
+    /// Throws when custody cannot be taken, so the Watch keeps (and queues)
+    /// its copy instead of treating the decision as delivered.
+    func admitWatchExecApprovalResolve(_ event: WatchExecApprovalResolveEvent) async throws {
+        guard let approvalID = ExecApprovalIdentifier.exact(event.approvalId),
+              let routedEvent = self.ownerScopedWatchExecApprovalEvent(
+                  event,
+                  approvalID: approvalID)
+        else {
+            GatewayDiagnostics.log("watch exec approval resolve rejected: unscoped or invalid approval")
+            Task { @MainActor [weak self] in
+                await self?.syncWatchExecApprovalSnapshot(reason: "legacy_watch_reply_rejected")
+            }
+            throw WatchMessagingError.admissionUnavailable
+        }
+        guard self.enqueuePendingWatchExecApprovalResolution(routedEvent, synchronize: true) else {
+            GatewayDiagnostics.log("watch exec approval resolve rejected: pending queue unavailable")
+            throw WatchMessagingError.admissionUnavailable
+        }
+        self.schedulePendingWatchExecApprovalResolutionFlush()
+    }
+
     @discardableResult
     func handleWatchExecApprovalResolve(_ event: WatchExecApprovalResolveEvent) async -> Bool {
         guard let approvalID = ExecApprovalIdentifier.exact(event.approvalId) else { return true }
@@ -7281,19 +7344,35 @@ extension NodeAppModel {
         return routedEvent
     }
 
-    private func enqueuePendingWatchExecApprovalResolution(_ event: WatchExecApprovalResolveEvent) {
-        guard let replyID = ExactOpaqueIdentifier.key(event.replyId),
-              !self.pendingWatchExecApprovalResolutions.contains(where: {
-                  ExactOpaqueIdentifier.key($0.replyId) == replyID
-              })
-        else { return }
+    /// Returns true only when the event is in the persisted pending queue
+    /// (newly enqueued or already present as the same replyId).
+    @discardableResult
+    private func enqueuePendingWatchExecApprovalResolution(
+        _ event: WatchExecApprovalResolveEvent,
+        synchronize: Bool = false) -> Bool
+    {
+        guard let replyID = ExactOpaqueIdentifier.key(event.replyId) else { return false }
+        if self.pendingWatchExecApprovalResolutions.contains(where: {
+            ExactOpaqueIdentifier.key($0.replyId) == replyID
+        }) {
+            return self.persistWatchExecApprovalBridgeState(synchronize: synchronize)
+        }
         // transferUserInfo is durable only until delivery. Retain the delivered action until
         // startup restores a route, while bounding malformed or replayed Watch traffic.
-        self.pendingWatchExecApprovalResolutions.append(event)
-        if self.pendingWatchExecApprovalResolutions.count > 32 {
-            self.pendingWatchExecApprovalResolutions.removeFirst()
+        // A full queue refuses admission instead of silently evicting the
+        // oldest undelivered decision; the Watch then retains its copy.
+        guard self.pendingWatchExecApprovalResolutions.count < 32 else {
+            GatewayDiagnostics.log("watch exec approval pending queue full; refusing admission")
+            return false
         }
-        self.persistWatchExecApprovalBridgeState()
+        self.pendingWatchExecApprovalResolutions.append(event)
+        guard self.persistWatchExecApprovalBridgeState(synchronize: synchronize) else {
+            self.pendingWatchExecApprovalResolutions.removeAll {
+                ExactOpaqueIdentifier.key($0.replyId) == replyID
+            }
+            return false
+        }
+        return true
     }
 
     private func removePendingWatchExecApprovalResolution(replyID: String) {

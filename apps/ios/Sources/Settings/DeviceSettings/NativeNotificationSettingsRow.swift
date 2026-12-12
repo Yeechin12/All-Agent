@@ -115,8 +115,8 @@ struct NativeNotificationSettingsRow: View {
         .onAppear { self.isVisible = true }
         .onDisappear {
             self.isVisible = false
-            self.actionTask?.cancel()
-            self.actionTask = nil
+            // Keep the action running so an authorized result still commits;
+            // only a still-pending consent prompt is retired.
             self.consent.cancel()
         }
         .task { await self.refreshAuthorization() }
@@ -138,7 +138,7 @@ struct NativeNotificationSettingsRow: View {
     }
 
     private func activate(openSettingsIfDenied: Bool) {
-        guard self.actionTask == nil else { return }
+        guard self.actionTask == nil, self.scenePhase == .active else { return }
         self.errorText = nil
         self.actionTask = Task { @MainActor in
             defer { self.actionTask = nil }
@@ -153,12 +153,15 @@ struct NativeNotificationSettingsRow: View {
                 }
                 return
             }
+            // Visibility/scene gate starting prompts only; they must not
+            // discard an already-authorized enrollment result.
             let status = await IOSDeviceSettingsActions.activateNativeNotifications(
                 confirmDisclosure: {
                     await self.consent.confirm(.notificationEnrollment, from: self.consentAnchor)
                 },
-                isCurrent: { !Task.isCancelled && self.isVisible })
-            guard !Task.isCancelled, self.isVisible else { return }
+                isCurrent: { !Task.isCancelled },
+                canInitiate: { self.isVisible && self.scenePhase == .active })
+            guard !Task.isCancelled else { return }
             if let status {
                 self.authorization = status
             } else {
@@ -169,7 +172,7 @@ struct NativeNotificationSettingsRow: View {
                self.enrollmentEnabled
             {
                 await self.appModel
-                    .retryNotificationRegistration(shouldContinue: { !Task.isCancelled && self.isVisible })
+                    .retryNotificationRegistration(shouldContinue: { !Task.isCancelled })
             }
         }
     }

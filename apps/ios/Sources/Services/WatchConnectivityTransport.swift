@@ -1,6 +1,7 @@
 import Foundation
 import OpenClawKit
 import OSLog
+import UIKit
 @preconcurrency import WatchConnectivity
 
 private struct WatchConnectivityTransportCallbacks {
@@ -16,6 +17,51 @@ func updateWatchSnapshotApplicationContext(_ payload: [String: Any], with sessio
         // The caller may retire while another snapshot holds this lock.
         try Task.checkCancellation()
         try session.updateApplicationContext(context)
+    }
+}
+
+/// Keeps the app running long enough for an inbound Watch payload to reach
+/// durable custody (or an explicit rejection) instead of being suspended
+/// between the delegate callback and the MainActor handler.
+final class WatchInboundBackgroundAssertion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+    private var expirationHandler: (@Sendable () -> Void)?
+
+    init(onExpiration: @escaping @Sendable () -> Void) {
+        self.expirationHandler = onExpiration
+    }
+
+    func start() {
+        let taskID = UIApplication.shared.beginBackgroundTask(
+            withName: "watch-inbound-admission")
+        { [weak self] in
+            // The system reclaims the assertion here; ending it is mandatory
+            // and the caller rejects the ACK so the Watch retains a copy.
+            self?.expire()
+        }
+        self.lock.withLock { self.taskID = taskID }
+    }
+
+    private func expire() {
+        let handler = self.lock.withLock {
+            defer { self.expirationHandler = nil }
+            return self.expirationHandler
+        }
+        handler?()
+        self.end()
+    }
+
+    func end() {
+        let taskID = self.lock.withLock {
+            defer {
+                self.taskID = .invalid
+                self.expirationHandler = nil
+            }
+            return self.taskID
+        }
+        guard taskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(taskID)
     }
 }
 
@@ -83,10 +129,14 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
     }
 
     private func sendPayload(
-        _ payload: [String: Any],
+        _ rawPayload: [String: Any],
         isSnapshot: Bool) async throws -> WatchNotificationSendResult
     {
-        try await Self.deliverPayload(
+        // Bound before any transport attempt: an oversize payload otherwise
+        // fails the interactive send and then fails again, silently, inside
+        // the background transfer queue.
+        let payload = try Self.boundedPayload(rawPayload)
+        return try await Self.deliverPayload(
             prepareSession: {
                 try await self.ensureActivated()
                 return try self.requireReadySession()
@@ -103,22 +153,102 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
                             payload,
                             with: session,
                             lock: self.snapshotContextLock)
-                        return "applicationContext"
+                        return (transport: "applicationContext", queuedForDelivery: true)
                     } catch {
                         Self.logger.error(
                             "watch updateApplicationContext failed: \(error.localizedDescription, privacy: .public)")
                     }
                 }
                 try Task.checkCancellation()
-                _ = session.transferUserInfo(payload)
-                return "transferUserInfo"
+                let transfer = session.transferUserInfo(payload)
+                // Only report queued while the system actually holds the
+                // transfer; a transfer that already finished (success or
+                // failure, reported via didFinish) is not queued anymore.
+                let queued = transfer.isTransferring
+                    || session.outstandingUserInfoTransfers.contains { $0 === transfer }
+                if !queued {
+                    Self.logger.error("watch transferUserInfo was not retained in the delivery queue")
+                    GatewayDiagnostics.log("watch messaging: transferUserInfo not queued")
+                }
+                return (transport: "transferUserInfo", queuedForDelivery: queued)
             })
+    }
+
+    /// WatchConnectivity rejects oversize dictionaries; align with the
+    /// existing 48 KiB Watch chat envelope bound.
+    static let maxPayloadBytes = 48 * 1024
+
+    static func serializedByteCount(_ payload: [String: Any]) throws -> Int {
+        do {
+            return try PropertyListSerialization.data(
+                fromPropertyList: payload,
+                format: .binary,
+                options: 0).count
+        } catch {
+            throw WatchMessagingError.invalidPayload
+        }
+    }
+
+    /// Notifications degrade by truncating display text so the alert still
+    /// arrives; other message families are rejected explicitly rather than
+    /// silently dropped by the transport (an approval prompt must never be
+    /// shown with a truncated command). Snapshots are exempt: they travel
+    /// via applicationContext, which carries larger state, and a truly
+    /// oversize context throws there and falls back to a transfer whose
+    /// failure is recorded by the didFinish delegate callback.
+    static func boundedPayload(_ payload: [String: Any]) throws -> [String: Any] {
+        var payload = payload
+        var bytes = try self.serializedByteCount(payload)
+        guard bytes > self.maxPayloadBytes else { return payload }
+        let type = payload["type"] as? String
+        if type == OpenClawWatchPayloadType.appSnapshot.rawValue
+            || type == OpenClawWatchPayloadType.execApprovalSnapshot.rawValue
+        {
+            return payload
+        }
+        guard type == OpenClawWatchPayloadType.notify.rawValue else {
+            throw WatchMessagingError.payloadTooLarge(bytes: bytes, limit: self.maxPayloadBytes)
+        }
+        for field in ["details", "body", "title"] where bytes > self.maxPayloadBytes {
+            guard let value = payload[field] as? String, !value.isEmpty else { continue }
+            let keepAtLeast = field == "details" ? 0 : 1
+            payload[field] = Self.truncated(
+                value,
+                removingAtLeastBytes: bytes - self.maxPayloadBytes,
+                keepingAtLeast: keepAtLeast)
+            bytes = try self.serializedByteCount(payload)
+        }
+        if bytes > self.maxPayloadBytes {
+            payload.removeValue(forKey: "actions")
+            payload.removeValue(forKey: "details")
+            bytes = try self.serializedByteCount(payload)
+        }
+        guard bytes <= self.maxPayloadBytes else {
+            throw WatchMessagingError.payloadTooLarge(bytes: bytes, limit: self.maxPayloadBytes)
+        }
+        Self.logger.notice("watch notify payload truncated to fit \(self.maxPayloadBytes, privacy: .public) bytes")
+        return payload
+    }
+
+    private static func truncated(
+        _ value: String,
+        removingAtLeastBytes excessBytes: Int,
+        keepingAtLeast minimumCharacters: Int) -> String
+    {
+        // Each removed character frees at least one UTF-8 byte, so removing
+        // excessBytes characters plus room for the 3-byte ellipsis (and a
+        // byte of margin) is sufficient.
+        let keep = max(minimumCharacters, value.count - excessBytes - 4)
+        guard keep < value.count else { return value }
+        if keep == 0 { return "" }
+        return String(value.prefix(keep)) + "…"
     }
 
     static func deliverPayload<Session>(
         prepareSession: () async throws -> Session,
         sendImmediately: (Session) async throws -> Bool,
-        enqueue: (Session) throws -> String) async throws -> WatchNotificationSendResult
+        enqueue: (Session) throws -> (transport: String, queuedForDelivery: Bool))
+        async throws -> WatchNotificationSendResult
     {
         let session = try await prepareSession()
         // Activation may outlive its caller; only a live request may start a transfer.
@@ -135,10 +265,11 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
         }
         // A failed interactive attempt has not admitted a new background transfer.
         try Task.checkCancellation()
-        return try WatchNotificationSendResult(
+        let enqueued = try enqueue(session)
+        return WatchNotificationSendResult(
             deliveredImmediately: false,
-            queuedForDelivery: true,
-            transport: enqueue(session))
+            queuedForDelivery: enqueued.queuedForDelivery,
+            transport: enqueued.transport)
     }
 
     private func updateCallbacks(_ update: (inout WatchConnectivityTransportCallbacks) -> Void) {
@@ -204,7 +335,16 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
             guard let handler = self.callbacksSnapshot().inboundEventHandler else {
                 throw WatchMessagingError.admissionUnavailable
             }
+            // Hold a background assertion from the delegate callback until
+            // admission settles, so suspension cannot strand the payload
+            // between delivery and durable custody.
+            let assertion = WatchInboundBackgroundAssertion {
+                acknowledgment?.reject(reason: "admission_unavailable")
+                GatewayDiagnostics.log("watch messaging: inbound background assertion expired")
+            }
+            assertion.start()
             Task { @MainActor in
+                defer { assertion.end() }
                 do {
                     // A transfer is not custody. The application must finish its commit before ACK.
                     try await handler(event)
@@ -302,6 +442,23 @@ extension WatchConnectivityTransport: WCSessionDelegate {
 
     func session(_: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         self.receivePayload(userInfo, transport: "transferUserInfo")
+    }
+
+    func session(
+        _: WCSession,
+        didFinish userInfoTransfer: WCSessionUserInfoTransfer,
+        error: (any Error)?)
+    {
+        guard let error else { return }
+        // The original sender already received a queued result; this is the
+        // only place a background transfer failure surfaces, so record it
+        // with the payload family (never payload text) for diagnosis.
+        let type = userInfoTransfer.userInfo["type"] as? String ?? "unknown"
+        Self.logger.error(
+            "watch transferUserInfo failed type=\(type, privacy: .public): "
+                + "\(error.localizedDescription, privacy: .public)")
+        GatewayDiagnostics.log(
+            "watch messaging: transferUserInfo failed type=\(type) error=\(error.localizedDescription)")
     }
 
     func sessionReachabilityDidChange(_ session: WCSession) {
