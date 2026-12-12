@@ -14,16 +14,21 @@ cd all-agent
 
 ```bash
 cp .env.example .env
-openssl rand -hex 32 | tee -a .env   # 生成 OPENCLAW_GATEWAY_TOKEN（复制到 .env 里）
 ```
 
 编辑 `.env`，至少设置：
 
 ```
-OPENCLAW_GATEWAY_TOKEN=<刚才生成的 token>
-OPENCLAW_GATEWAY_BIND=lan          # 局域网/tailnet 绑定
+OPENCLAW_GATEWAY_BIND=lan          # 局域网/tailnet 绑定（只走 Tailscale 时也可 loopback + 改 compose 绑 tailnet IP，见第 5 节）
 OPENCLAW_TZ=Asia/Shanghai          # 你的时区
 ```
+
+`OPENCLAW_GATEWAY_TOKEN` 不用自己生成：`scripts/docker/setup.sh` 会自动
+生成随机 token 并写进 `.env`（已有的会复用）。注意 `.env.example` 里那行
+token 是占位符，Gateway 会拒绝用它启动；把那行删掉或留空即可，setup.sh
+会写入真 token。装完后 token 在仓库目录的 `.env` 里查，客户端配对时填它。
+不要把 `openssl rand` 的输出裸追加进 `.env`——没有 `KEY=` 的行会把
+compose 的 env 解析写坏。
 
 （可选）`OPENCLAW_SANDBOX=1` 开启 agent 执行沙箱——更安全但部分工具受限，
 第一版可不开。
@@ -57,7 +62,13 @@ tailscale ip -4
 ```
 
 客户端填的 Gateway 地址 = 服务器的 Tailscale IP（如 `100.x.x.x`），
-端口 18789，token 用第 2 步生成的。Android/macOS App 内有对应配置页。
+端口 18789，token 用 `.env` 里的 `OPENCLAW_GATEWAY_TOKEN`。
+Android/macOS App 内有对应配置页。
+
+注意自带 `docker-compose.yml` 默认把 18789 只绑在 `127.0.0.1`（防公网
+裸暴露）。走 Tailscale 时，要把 compose 里 18789 那行的 `127.0.0.1`
+改成本机 Tailscale IP 再 `docker compose up -d`，否则客户端连不上。
+Bridge 18790 与 MSTeams 3978 默认不发布，需要时按 compose 里注释打开。
 
 不用 Tailscale 的替代：WireGuard / ZeroTier，或仅在家用 LAN 内使用
 （`OPENCLAW_GATEWAY_BIND=lan` + 防火墙只放行 tailnet/LAN）。
@@ -72,8 +83,28 @@ tailscale ip -4
 ```bash
 docker compose logs -f openclaw-gateway   # 看日志
 docker compose restart openclaw-gateway  # 重启
-docker compose pull && docker compose up -d   # 更新镜像（先 git pull）
+git pull && bash scripts/docker/setup.sh  # 更新：拉新代码后重跑 setup（会重建本地镜像）
 ```
 
-数据都在挂载目录（默认 `~/.openclaw`）：会话、记忆、配置、workspace 全在这，
-删容器不丢数据。
+镜像是本地构建的 `openclaw:local`，`docker compose pull` 拉不到新版本，
+只 `up -d` 也不会重建——更新必须重跑 setup.sh（或 `docker compose up -d --build`）。
+
+### 备份（换机/恢复要备全三处）
+
+数据不在一个目录里，漏备任何一处都会丢凭证：
+
+| 位置 | 内容 |
+|---|---|
+| `~/.openclaw` | 会话、记忆、配置（openclaw.json）、workspace |
+| `~/.openclaw-auth-profile-secrets` | auth profile 加密密钥（丢了已存的登录凭证解不开） |
+| 仓库目录 `.env` | Gateway token 与部署设置 |
+
+```bash
+tar czf all-agent-backup-$(date +%F).tar.gz -C ~ .openclaw .openclaw-auth-profile-secrets
+cp .env all-agent-backup.env   # 与上面的包放一起，妥善保管
+chmod 600 all-agent-backup.env
+```
+
+`.env` 与密钥目录含凭证：本机权限收紧（`chmod 600 .env`、
+`chmod 700 ~/.openclaw-auth-profile-secrets`），备份包不要放公开网盘。
+删容器不丢数据；删上面三处才丢。

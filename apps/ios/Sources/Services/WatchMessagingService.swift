@@ -6,6 +6,8 @@ enum WatchMessagingError: LocalizedError {
     case notPaired
     case watchAppNotInstalled
     case admissionUnavailable
+    case payloadTooLarge(bytes: Int, limit: Int)
+    case invalidPayload
 
     var errorDescription: String? {
         switch self {
@@ -17,6 +19,10 @@ enum WatchMessagingError: LocalizedError {
             "WATCH_UNAVAILABLE: OpenClaw watch companion app is not installed"
         case .admissionUnavailable:
             "WATCH_UNAVAILABLE: Watch chat storage is not ready"
+        case let .payloadTooLarge(bytes, limit):
+            "WATCH_PAYLOAD_TOO_LARGE: \(bytes) bytes exceeds \(limit) byte limit"
+        case .invalidPayload:
+            "WATCH_PAYLOAD_INVALID: payload is not property-list serializable"
         }
     }
 }
@@ -30,11 +36,11 @@ final class WatchMessagingService: @preconcurrency WatchMessagingServicing {
     private var chatDeliveryReceiptAckHandler: (@Sendable (OpenClawWatchChatDeliveryReceiptAck) async throws -> Void)?
     private var legacyChatRejectedHandler: (@Sendable () -> Void)?
     private var hasRejectedLegacyChat = false
-    private var execApprovalResolveHandler: (@Sendable (WatchExecApprovalResolveEvent) -> Void)?
+    private var execApprovalResolveHandler: (@Sendable (WatchExecApprovalResolveEvent) async throws -> Void)?
     private var execApprovalSnapshotRequestHandler: (
         @Sendable (WatchExecApprovalSnapshotRequestEvent) -> Void)?
     private var appSnapshotRequestHandler: (@Sendable (WatchAppSnapshotRequestEvent) -> Void)?
-    private var appCommandHandler: (@Sendable (WatchAppCommandEvent) -> Void)?
+    private var appCommandHandler: (@Sendable (WatchAppCommandEvent) async throws -> Void)?
 
     init(transport: WatchConnectivityTransport = WatchConnectivityTransport()) {
         self.transport = transport
@@ -86,7 +92,9 @@ final class WatchMessagingService: @preconcurrency WatchMessagingServicing {
         if self.hasRejectedLegacyChat { handler?() }
     }
 
-    func setExecApprovalResolveHandler(_ handler: (@Sendable (WatchExecApprovalResolveEvent) -> Void)?) {
+    func setExecApprovalResolveHandler(
+        _ handler: (@Sendable (WatchExecApprovalResolveEvent) async throws -> Void)?)
+    {
         self.execApprovalResolveHandler = handler
     }
 
@@ -100,7 +108,7 @@ final class WatchMessagingService: @preconcurrency WatchMessagingServicing {
         self.appSnapshotRequestHandler = handler
     }
 
-    func setAppCommandHandler(_ handler: (@Sendable (WatchAppCommandEvent) -> Void)?) {
+    func setAppCommandHandler(_ handler: (@Sendable (WatchAppCommandEvent) async throws -> Void)?) {
         self.appCommandHandler = handler
     }
 
@@ -191,13 +199,19 @@ final class WatchMessagingService: @preconcurrency WatchMessagingServicing {
                 code: "upgrade_required",
                 message: "Update OpenClaw on iPhone and Apple Watch before sending Watch messages.")
         case let .execApprovalResolve(event):
-            self.execApprovalResolveHandler?(event)
+            // No handler means no custody: fail explicitly so the Watch
+            // queues a durable copy instead of treating the tap as delivered.
+            guard let handler = self.execApprovalResolveHandler
+            else { throw WatchMessagingError.admissionUnavailable }
+            try await handler(event)
         case let .execApprovalSnapshotRequest(event):
             self.execApprovalSnapshotRequestHandler?(event)
         case let .appSnapshotRequest(event):
             self.appSnapshotRequestHandler?(event)
         case let .appCommand(event):
-            self.appCommandHandler?(event)
+            guard let handler = self.appCommandHandler
+            else { throw WatchMessagingError.admissionUnavailable }
+            try await handler(event)
         }
     }
 }

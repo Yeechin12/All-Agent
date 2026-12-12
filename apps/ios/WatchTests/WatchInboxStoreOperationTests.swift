@@ -23,6 +23,50 @@ struct WatchInboxStoreOperationTests {
         #expect(WatchExecApprovalSnapshotRequestToken(requestId: composed, gatewayStableID: nil) == nil)
     }
 
+    @Test func `duplicate and stale notifications do not overwrite the newest`() throws {
+        try Self.withStore { store, defaults in
+            func notify(id: String, body: String, sentAtMs: Int64) -> WatchNotifyMessage {
+                WatchNotifyMessage(
+                    id: id,
+                    title: "OpenClaw",
+                    body: body,
+                    sentAtMs: sentAtMs,
+                    promptId: nil,
+                    sessionKey: "main",
+                    gatewayStableID: "watch-test-gateway",
+                    kind: nil,
+                    details: nil,
+                    expiresAtMs: nil,
+                    risk: nil,
+                    actions: [])
+            }
+            store.consume(message: notify(id: "a", body: "first", sentAtMs: 100), transport: "test")
+            store.consume(message: notify(id: "b", body: "second", sentAtMs: 200), transport: "test")
+            #expect(store.body == "second")
+
+            // A-B-A redelivery: the bounded recent-ID window drops the copy
+            // instead of reposting A over B.
+            store.consume(message: notify(id: "a", body: "first", sentAtMs: 100), transport: "test")
+            #expect(store.body == "second")
+
+            // A never-seen but older notification is dropped by the sentAt
+            // monotonic guard.
+            store.consume(message: notify(id: "c", body: "stale", sentAtMs: 150), transport: "test")
+            #expect(store.body == "second")
+
+            // A genuinely newer notification still lands.
+            store.consume(message: notify(id: "d", body: "third", sentAtMs: 300), transport: "test")
+            #expect(store.body == "third")
+
+            // Dedupe and the monotonic guard survive relaunch.
+            let restored = WatchInboxStore(defaults: defaults, requestNotificationAuthorization: false)
+            restored.consume(message: notify(id: "b", body: "second", sentAtMs: 200), transport: "test")
+            #expect(restored.body == "third")
+            restored.consume(message: notify(id: "e", body: "older", sentAtMs: 250), transport: "test")
+            #expect(restored.body == "third")
+        }
+    }
+
     @Test func `reply completion cannot overwrite a replacement prompt`() throws {
         try Self.withStore { store, defaults in
             let originalAction = WatchPromptAction(id: "original-action", label: "Approve original")

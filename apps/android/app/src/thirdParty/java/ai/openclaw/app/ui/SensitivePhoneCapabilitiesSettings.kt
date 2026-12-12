@@ -41,7 +41,7 @@ internal fun FlavorPhoneCapabilitiesSettings(viewModel: MainViewModel) {
           title = nativeString("Control other apps"),
           subtitle =
             if (enabled) {
-              nativeString("Shown in Android Accessibility settings.")
+              nativeString("Turn on both 'All-Agent' and 'OpenClaw UI control' in Android Accessibility settings.")
             } else {
               nativeString("Other apps stay untouched.")
             },
@@ -68,7 +68,7 @@ internal fun FlavorPhoneCapabilitiesSettings(viewModel: MainViewModel) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           Text(
             nativeString(
-              "Enabling lets OpenClaw observe and control other apps' screens when armed. Android accessibility access is required.",
+              "Enabling lets OpenClaw view other apps' screens (including screenshots sent to your configured AI provider) and tap, swipe, and type on your behalf. In Android Accessibility settings, turn on both entries: 'All-Agent' and 'OpenClaw UI control'.",
             ),
           )
         }

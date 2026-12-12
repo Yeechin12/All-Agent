@@ -1,6 +1,8 @@
 # All-Agent 部署与魔改指南
 
-> 本仓库 fork 自 [openclaw/openclaw](https://github.com/openclaw/openclaw)（upstream: `origin`）。
+> 本仓库 fork 自 [openclaw/openclaw](https://github.com/openclaw/openclaw)。
+> remote 约定：`origin` 指向本 fork（Yeechin12/All-Agent），`upstream` 指向
+> openclaw/openclaw；定制改动走 PR 合入 `main`。
 > 定位：**个人 Agent 助手**——Linux 常开服务器跑 Gateway（agent 后端），日常主力
 > Android 手机 + Apple Watch（watchOS），macOS 桌面为辅。
 
@@ -33,7 +35,7 @@ bash scripts/docker/setup.sh          # 构建镜像 + 起 gateway 容器
 
 | 变量 | 说明 |
 |---|---|
-| `OPENCLAW_GATEWAY_TOKEN` | 鉴权 token，`openssl rand -hex 32` 生成；绑定非 loopback 时必填 |
+| `OPENCLAW_GATEWAY_TOKEN` | 鉴权 token，`setup.sh` 自动生成并写入 `.env`（已有则复用）；绑定非 loopback 时必填 |
 | `OPENCLAW_GATEWAY_BIND` | `lan`（局域网）或 `loopback`（仅本机，配合 Tailscale） |
 | `OPENCLAW_TZ` | 容器时区 |
 | `OPENCLAW_SANDBOX` | agent 执行沙箱开关（1 开启，需 Docker CLI） |
@@ -43,16 +45,62 @@ bash scripts/docker/setup.sh          # 构建镜像 + 起 gateway 容器
 2. WireGuard / ZeroTier；
 3. 必须公网时走 TLS 反代（nginx/Caddy）+ 强 token。
 
-端口：Gateway 18789（WS）、Bridge 18790、MSTeams webhook 3978（用不到可不暴露）。
+端口：Gateway 18789（WS）、Bridge 18790、MSTeams webhook 3978。
+自带 `docker-compose.yml` 默认只把 18789 绑在 `127.0.0.1`，18790/3978
+默认注释掉（用不到就不开；MSTeams webhook 需要时也应走 TLS 反代，不要裸开）。
+走 Tailscale 时，把 compose 里 18789 那行的 `127.0.0.1` 改成本机 Tailscale IP
+（`tailscale ip -4` 查到的 `100.x.x.x`），客户端填这个 IP + 18789；
+走局域网则改成局域网 IP。不要改成 `0.0.0.0` 裸暴露公网——那样只剩 token 一道防线。
 
 ## 二、客户端配对
 
-- **Android**：装 App（`pnpm android:install`）→ 填 Gateway 地址 + token →
-  手机通知直回、Tile 快捷启动。
+- **Android**：装 App 必须用 third-party flavor：
+  `pnpm android:install:third-party`。默认的 `pnpm android:install` 装的是
+  Play flavor，其中无障碍屏幕控制被编译期关死（开关面板不出现、
+  screen-control 命令恒不可用），装了也用不了本 fork 的头号功能。
+  装好后填 Gateway 地址 + token → 手机通知直回、Tile 快捷启动；
+  再到应用设置里打开「控制其他应用」开关，并按提示在系统无障碍设置里
+  启用对应服务。
 - **watchOS**：先装 iPhone 伴侣 App（`apps/ios`，Xcode 构建），Watch App 随之安装；
   手表经 iPhone 中继，不需要单独配置 Gateway 地址。
 - **macOS**：`apps/macos` 构建后同样填地址 + token。
 
+配对有**两级审批**，缺一不可（详见 `docs/nodes/pairing-and-status.md`）：
+设备连上后先批设备准入，手机重连后再批它声明的命令面。未批命令面时
+没有任何手机命令生效，表现为「连上了但 agent 调不到手机能力」。在
+Gateway 机器上执行：
+
+```bash
+openclaw devices list
+openclaw devices approve <deviceRequestId>
+# 手机重连后：
+openclaw nodes pending
+openclaw nodes approve <nodeRequestId>
+openclaw nodes status
+```
+
+另外，screen-control 的四个命令不在默认放行名单里，还要在 Gateway 配置
+（`~/.openclaw/openclaw.json`）里显式 allow，之后重启 Gateway 生效：
+
+```json5
+{
+  gateway: {
+    nodes: {
+      commands: {
+        allow: [
+          "mobile.screen.capture",
+          "mobile.ui.tap",
+          "mobile.ui.swipe",
+          "mobile.ui.setText",
+        ],
+      },
+    },
+  },
+}
+```
+
+注意 allow 只是「允许这类命令被调用」；tap/swipe/setText 每次执行前仍会
+弹逐次审批，截图则靠手机端开关控制。
 ## 三、魔改指引
 
 常见定制点与对应位置：
@@ -62,12 +110,13 @@ bash scripts/docker/setup.sh          # 构建镜像 + 起 gateway 容器
 | 品牌名/图标 | `apps/*/Resources`、`apps/android/app/src/main/res`、`apps/ios/Assets.xcassets` |
 | 保留哪些聊天渠道 | `src/channels/`（删掉不用的渠道包减小体积） |
 | 系统提示词/人格 | `docs/reference/templates/Soul.md` 等模板 + 配置 |
-| 工具集裁剪 | `src/tools/`、`packages/plugin-sdk` |
+| 工具集裁剪 | `src/agents/tools/`、`packages/plugin-sdk` |
 | Gateway 默认配置 | `openclaw.json` 模板 / `OPENCLAW_*` 环境变量 |
 | watchOS 行为 | `apps/ios/WatchApp/Sources/`（参照 `apps/android/wear/BEHAVIOR.md` 契约） |
 
-**升级策略**：`origin` 保持指向 openclaw/openclaw，定期 `git fetch origin` 挑拣
-上游修复；魔改集中在独立分支，避免直接改 master。
+**升级策略**：`origin` 指向本 fork，`upstream` 指向 openclaw/openclaw，
+定期 `git fetch upstream` 挑拣上游修复；定制改动走 PR 合入 `main`，
+不在 `main` 上直接提交。
 
 ## 四、本机构建命令速查
 
@@ -75,7 +124,7 @@ bash scripts/docker/setup.sh          # 构建镜像 + 起 gateway 容器
 pnpm install            # 依赖（首次）
 pnpm build              # 构建 gateway dist
 pnpm gateway:dev         # 本地起 gateway（跳过渠道）
-pnpm android:install    # Android debug 安装
+pnpm android:install:third-party  # Android debug 安装（third-party flavor，含屏幕控制）
 pnpm ios:build          # iOS/watchOS（需完整 Xcode，本机当前仅 CLT）
 ```
 

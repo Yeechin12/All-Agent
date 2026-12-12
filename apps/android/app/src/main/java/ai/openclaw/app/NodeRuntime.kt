@@ -450,6 +450,8 @@ private data class QueuedNotificationNodeEvent(
 internal class NotificationNodeEventOutbox(
   private val capacity: Int = MAX_PENDING_NOTIFICATION_EVENTS,
   private val isAuthorized: (PendingNotificationNodeEvent) -> Boolean = { true },
+  private val isDeferred: (PendingNotificationNodeEvent) -> Boolean = { false },
+  private val maxAgeMs: Long = NOTIFICATION_EVENT_MAX_AGE_MS,
   private val isConnected: () -> Boolean = { true },
   private val deliveryIntervalMs: () -> Long = { 0L },
   private val nowEpochMs: () -> Long = System::currentTimeMillis,
@@ -470,6 +472,12 @@ internal class NotificationNodeEventOutbox(
 
   fun enqueue(event: PendingNotificationNodeEvent) {
     synchronized(stateLock) {
+      // Same notification key: only the latest update matters. Replacing in
+      // place keeps chatty apps from filling the outbox with stale versions.
+      val key = notificationEventKey(event)
+      if (key != null) {
+        pending.removeAll { notificationEventKey(it.event) == key }
+      }
       if (pending.size == capacity) pending.removeFirst()
       pending.addLast(QueuedNotificationNodeEvent(generation = generation.get(), event = event))
     }
@@ -502,13 +510,20 @@ internal class NotificationNodeEventOutbox(
       wakeDelivery.receive()
       while (true) {
         val queued = synchronized(stateLock) { pending.firstOrNull() } ?: break
-        if (queued.generation != generation.get() || !isAuthorized(queued.event)) {
+        if (queued.generation != generation.get() || !isAuthorized(queued.event) || isExpired(queued.event)) {
           synchronized(stateLock) {
             if (pending.firstOrNull() === queued) pending.removeFirst()
           }
           continue
         }
         if (!isConnected()) break
+        if (isDeferred(queued.event)) {
+          // Quiet hours: hold instead of dropping. The TTL check above
+          // still discards events that age out while deferred. Short
+          // slices keep policy changes responsive.
+          sleep(30_000L)
+          continue
+        }
         if (!awaitDeliverySlot(queued)) continue
         val admitted =
           synchronized(stateLock) {
@@ -561,6 +576,11 @@ internal class NotificationNodeEventOutbox(
     return false
   }
 
+  private fun isExpired(event: PendingNotificationNodeEvent): Boolean {
+    val postTimeMs = notificationEventPostTimeMs(event) ?: return false
+    return nowEpochMs() - postTimeMs > maxAgeMs
+  }
+
   private fun clearLocked() {
     // Only an admitted RPC needs transport invalidation; queued payloads have no socket side effect.
     if (inFlight?.generation == generation.get()) invalidateConnection()
@@ -569,6 +589,18 @@ internal class NotificationNodeEventOutbox(
     pending.clear()
   }
 }
+
+/** Notification events older than this are dropped instead of delivered as new. */
+internal const val NOTIFICATION_EVENT_MAX_AGE_MS = 15L * 60L * 1000L
+
+private val notificationEventKeyRegex = Regex("\"key\"\s*:\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+private val notificationEventPostTimeRegex = Regex("\"postTimeMs\"\s*:\s*(\d+)")
+
+internal fun notificationEventKey(event: PendingNotificationNodeEvent): String? =
+  event.payloadJson?.let { notificationEventKeyRegex.find(it)?.groupValues?.get(1) }?.takeIf { it.isNotEmpty() }
+
+internal fun notificationEventPostTimeMs(event: PendingNotificationNodeEvent): Long? =
+  event.payloadJson?.let { notificationEventPostTimeRegex.find(it)?.groupValues?.get(1)?.toLongOrNull() }
 
 /** Distinguishes a stalled TLS probe from a WebSocket connect timeout; only the former can offer manual pin entry. */
 internal const val GATEWAY_TLS_HANDSHAKE_TIMEOUT_REASON = "tls-handshake-timeout"
@@ -1050,7 +1082,11 @@ class NodeRuntime internal constructor(
           photosEnabled = SensitiveFeatureConfig.photosEnabled,
           permissionSnapshot = permissionSnapshot,
         ),
-      notificationsHandler = NotificationsHandler(appContext = appContext),
+      notificationsHandler =
+        NotificationsHandler(
+          appContext = appContext,
+          readPolicy = { prefs.getNotificationForwardingPolicy(appPackageName = appContext.packageName) },
+        ),
       systemHandler = SystemHandler(appContext = appContext),
       photosHandler = PhotosHandler(appContext = appContext),
       contactsHandler = ContactsHandler(appContext = appContext),
@@ -1087,6 +1123,10 @@ class NodeRuntime internal constructor(
       },
       screenControlAvailable = {
         SensitiveFeatureConfig.accessibilityControlEnabled && screenControlHandler.isReady()
+      },
+      notificationsAvailable = {
+        prefs.notificationForwardingEnabled.value &&
+          DeviceNotificationListenerService.isAccessEnabled(appContext)
       },
       voiceWakeAvailable = ::isVoiceWakeCapabilityEnabled,
     )
@@ -1919,6 +1959,7 @@ class NodeRuntime internal constructor(
   private val notificationOutbox: NotificationNodeEventOutbox by lazy {
     NotificationNodeEventOutbox(
       isAuthorized = ::isNotificationEventStillAuthorized,
+      isDeferred = ::isNotificationEventDeferred,
       isConnected = nodeSession::isReady,
       deliveryIntervalMs = ::notificationDeliveryIntervalMs,
       invalidateConnection = nodeSession::reconnect,
@@ -1954,8 +1995,14 @@ class NodeRuntime internal constructor(
     val eventSessionKey = payload["sessionKey"].asStringOrNull()?.trim()?.ifEmpty { null }
     return policy.enabled &&
       policy.sessionKey == eventSessionKey &&
-      policy.allowsPackage(packageName) &&
-      !policy.isWithinQuietHours(nowEpochMs = System.currentTimeMillis())
+      policy.allowsPackage(packageName)
+  }
+
+  /** Quiet hours defer delivery (subject to outbox TTL) instead of dropping. */
+  private fun isNotificationEventDeferred(event: PendingNotificationNodeEvent): Boolean {
+    if (event.event != "notifications.changed") return false
+    val policy = prefs.getNotificationForwardingPolicy(appPackageName = appContext.packageName)
+    return policy.enabled && policy.isWithinQuietHours(nowEpochMs = System.currentTimeMillis())
   }
 
   init {
@@ -3051,7 +3098,8 @@ class NodeRuntime internal constructor(
         mobileUiHandler.isConnected.collect { connected ->
           if (connected == lastMobileUiConnected) return@collect
           lastMobileUiConnected = connected
-          refreshAcceptedGatewayConnection()
+          // Node surface only: a full operator refresh would drop in-flight chat.
+          refreshAcceptedGatewayConnection(refreshOperator = false)
         }
       }
     }
@@ -3593,6 +3641,9 @@ class NodeRuntime internal constructor(
   fun setNotificationForwardingEnabled(value: Boolean) {
     if (prefs.notificationForwardingEnabled.value == value) return
     notificationOutbox.updatePolicy { prefs.setNotificationForwardingEnabled(value) }
+    if (!value) {
+      DeviceNotificationListenerService.clearRecentPackages(appContext)
+    }
   }
 
   fun setNotificationForwardingMode(mode: NotificationPackageFilterMode) {

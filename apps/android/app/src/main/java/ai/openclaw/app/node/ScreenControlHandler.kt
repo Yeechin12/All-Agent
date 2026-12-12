@@ -7,7 +7,9 @@ import android.graphics.Bitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -15,17 +17,34 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 private val FLOAT_ARRAY_NAN = floatArrayOf(Float.NaN, Float.NaN, Float.NaN, Float.NaN)
 
 /** Gateway screen-control commands backed by the accessibility service. */
 class ScreenControlHandler(private val appContext: Context) {
 
+    // Serializes captures: the system screenshot API is rate-limited (~3/s),
+    // so concurrent invokes would mostly fail or return stale frames.
+    private val captureMutex = Mutex()
+
     /** True when the accessibility service is bound (user enabled it in settings). */
     fun isReady(): Boolean = ScreenControl.isReady()
 
     /** Handles mobile.screen.capture: returns the screen as a base64 PNG. */
-    suspend fun handleCapture(_paramsJson: String?): InvokeResult =
+    suspend fun handleCapture(_paramsJson: String?): InvokeResult {
+        if (!captureMutex.tryLock()) {
+            return nodeInvokeError("SCREENSHOT_BUSY", "another screen capture is in progress")
+        }
+        try {
+            return captureLocked()
+        } finally {
+            captureMutex.unlock()
+        }
+    }
+
+    private suspend fun captureLocked(): InvokeResult =
         withContext(Dispatchers.Main) {
             try {
                 val bitmap = suspendCancellableBitmap { onResult ->
@@ -37,13 +56,20 @@ class ScreenControlHandler(private val appContext: Context) {
                         "accessibility screenshot failed (service not connected, rate-limited, or secure window)",
                     )
                 }
-                val (bytes, mime) = compressPng(bitmap)
+                val width = bitmap.width
+                val height = bitmap.height
+                val (bytes, mime) =
+                    try {
+                        compressPng(bitmap)
+                    } finally {
+                        bitmap.recycle()
+                    }
                 InvokeResult.ok(
                     Json.encodeToString(
                         buildJsonObject {
                             put("mimeType", mime)
-                            put("width", bitmap.width)
-                            put("height", bitmap.height)
+                            put("width", width)
+                            put("height", height)
                             put("image", "data:$mime;base64,${Base64.getEncoder().encodeToString(bytes)}")
                         },
                     ),
@@ -125,16 +151,28 @@ class ScreenControlHandler(private val appContext: Context) {
 
     private suspend fun suspendCancellableBitmap(
         start: (onResult: (Bitmap?) -> Unit) -> Unit,
-    ): Bitmap? = suspendCancellableCoroutine { cont ->
-        var settled = false
-        start { bitmap ->
-            if (!settled) {
-                settled = true
-                cont.resume(bitmap) { _, _, _ -> }
+    ): Bitmap? =
+        withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                val settled = AtomicBoolean(false)
+                start { bitmap ->
+                    if (!settled.compareAndSet(false, true)) {
+                        bitmap?.recycle()
+                        return@start
+                    }
+                    if (cont.isActive) {
+                        cont.resume(bitmap)
+                    } else {
+                        // Caller already cancelled/timed out: free the frame
+                        // instead of leaking a full-screen bitmap to GC.
+                        bitmap?.recycle()
+                    }
+                }
             }
         }
-        // Accessibility callbacks run on the service's main handler; the
-        // continuation resumes once the callback fires.
+
+    private companion object {
+        const val SCREENSHOT_TIMEOUT_MS = 5_000L
     }
 
     private fun compressPng(bitmap: Bitmap): Pair<ByteArray, String> {

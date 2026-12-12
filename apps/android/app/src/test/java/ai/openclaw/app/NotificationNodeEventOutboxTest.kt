@@ -338,6 +338,86 @@ class NotificationNodeEventOutboxTest {
       }
     }
 
+  @Test
+  fun enqueueMergesSameNotificationKeyKeepingLatest() =
+    runBlocking {
+      val delivered = Channel<String>(Channel.UNLIMITED)
+      var connected = false
+      val outbox =
+        NotificationNodeEventOutbox(isConnected = { connected }, nowEpochMs = { 3_000L }) { pending ->
+          delivered.send(pending.payloadJson.orEmpty())
+          NodeEventSendOutcome.COMPLETED
+        }
+      val deliveryJob = launch { outbox.deliver() }
+      try {
+        outbox.enqueue(notificationEvent("""{"key":"k1","postTimeMs":1000,"text":"old"}"""))
+        outbox.enqueue(notificationEvent("""{"key":"k1","postTimeMs":2000,"text":"new"}"""))
+        outbox.enqueue(notificationEvent("""{"key":"k2","postTimeMs":2000,"text":"other"}"""))
+        connected = true
+        outbox.onConnected()
+        assertEquals(
+          """{"key":"k1","postTimeMs":2000,"text":"new"}""",
+          withTimeout(1_000) { delivered.receive() },
+        )
+        assertEquals(
+          """{"key":"k2","postTimeMs":2000,"text":"other"}""",
+          withTimeout(1_000) { delivered.receive() },
+        )
+        assertEquals(null, withTimeoutOrNull(100) { delivered.receive() })
+      } finally {
+        deliveryJob.cancelAndJoin()
+      }
+    }
+
+  @Test
+  fun deliverDropsEventsOlderThanTtl() =
+    runBlocking {
+      val delivered = Channel<String>(Channel.UNLIMITED)
+      val now = 10_000_000L
+      val outbox =
+        NotificationNodeEventOutbox(
+          nowEpochMs = { now },
+          maxAgeMs = 15L * 60L * 1000L,
+        ) { pending ->
+          delivered.send(pending.payloadJson.orEmpty())
+          NodeEventSendOutcome.COMPLETED
+        }
+      val deliveryJob = launch { outbox.deliver() }
+      try {
+        outbox.enqueue(notificationEvent("""{"key":"stale","postTimeMs":${now - 16L * 60L * 1000L}}"""))
+        outbox.enqueue(notificationEvent("""{"key":"fresh","postTimeMs":${now - 60_000L}}"""))
+        assertEquals(
+          """{"key":"fresh","postTimeMs":${now - 60_000L}}""",
+          withTimeout(1_000) { delivered.receive() },
+        )
+        assertEquals(null, withTimeoutOrNull(100) { delivered.receive() })
+      } finally {
+        deliveryJob.cancelAndJoin()
+      }
+    }
+
+  @Test
+  fun deferredEventsAreHeldNotDropped() =
+    runBlocking {
+      val delivered = Channel<String>(Channel.UNLIMITED)
+      var deferred = true
+      val outbox =
+        NotificationNodeEventOutbox(
+          isDeferred = { deferred },
+          sleep = { deferred = false },
+        ) { pending ->
+          delivered.send(pending.payloadJson.orEmpty())
+          NodeEventSendOutcome.COMPLETED
+        }
+      val deliveryJob = launch { outbox.deliver() }
+      try {
+        outbox.enqueue(notificationEvent("quiet"))
+        assertEquals("quiet", withTimeout(1_000) { delivered.receive() })
+      } finally {
+        deliveryJob.cancelAndJoin()
+      }
+    }
+
   private fun notificationEvent(payload: String) =
     PendingNotificationNodeEvent(
       event = "notifications.changed",

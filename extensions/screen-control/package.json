@@ -1,6 +1,6 @@
 {
   "name": "@openclaw/screen-control",
-  "version": "2026.12.2",
+  "version": "2026.11.12",
   "description": "OpenClaw Android computer-use bridge: screen capture and accessibility touch actions",
   "type": "module",
   "dependencies": {},

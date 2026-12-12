@@ -5,6 +5,12 @@ import UIKit
 import UserNotifications
 import WebKit
 
+enum IOSDeviceSettingsBridgeError: Error {
+    /// A web dashboard change arrived while the app was not in the foreground;
+    /// consent and OS permission prompts must never start from the background.
+    case appNotForeground
+}
+
 @MainActor
 final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
     private typealias RequestIdentity = IOSDeviceSettingsDocument.RequestIdentity
@@ -232,7 +238,13 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
                     return
                 }
                 self.refresh()
-                reply.finish(error: "Device settings could not be updated. Try again.")
+                if error is IOSDeviceSettingsBridgeError {
+                    reply.finish(
+                        error: "Device settings can only be changed while OpenClaw is in the foreground "
+                            + "on this device.")
+                } else {
+                    reply.finish(error: "Device settings could not be updated. Try again.")
+                }
             }
         } onCancel: {
             reply.retire()
@@ -260,8 +272,24 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
         return connection.hasSameControlUIInputs(as: current)
     }
 
+    /// Requests that can start a consent or OS permission prompt. Checked when
+    /// the queued request is applied, not when it arrived, so a request queued
+    /// in the foreground cannot pop a prompt after the app backgrounds.
+    static func requiresForeground(_ request: DeviceSettingsRequest) -> Bool {
+        switch request {
+        case .set, .requestPermission: true
+        default: false
+        }
+    }
+
     private func apply(_ request: DeviceSettingsRequest, sourceID: RequestIdentity) async throws -> Bool {
+        if Self.requiresForeground(request), UIApplication.shared.applicationState != .active {
+            throw IOSDeviceSettingsBridgeError.appNotForeground
+        }
         let isCurrent: @MainActor @Sendable () -> Bool = { [weak self] in self?.isCurrent(sourceID) == true }
+        let canInitiate: @MainActor @Sendable () -> Bool = {
+            UIApplication.shared.applicationState == .active
+        }
         switch request {
         case .status:
             self.refreshLocationAvailability()
@@ -275,14 +303,16 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
                 appModel: self.appModel,
                 appearanceModel: self.appearanceModel,
                 confirm: self.confirm,
-                isCurrent: isCurrent)
+                isCurrent: isCurrent,
+                canInitiate: canInitiate)
         case let .requestPermission(permission):
             return try await IOSDeviceSettingsActions.requestPermission(
                 permission,
                 appModel: self.appModel,
                 permissions: self.permissions,
                 confirm: self.confirm,
-                isCurrent: isCurrent)
+                isCurrent: isCurrent,
+                canInitiate: canInitiate)
         case .openSystemSettings:
             if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) }
         case let .open(panel):
@@ -295,7 +325,7 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     private func confirm(_ request: IOSDeviceSettingsConsent) async -> Bool {
-        await self.consent.confirm(request, from: self.webView)
+        await self.consent.confirm(request, source: .webDashboard, from: self.webView)
     }
 
     private func readSnapshot(sourceID: RequestIdentity) async -> DeviceSettingsSnapshot? {

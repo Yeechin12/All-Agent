@@ -11,4 +11,22 @@ struct HealthCommandsTests {
         let data = try JSONEncoder().encode(params)
         #expect(String(decoding: data, as: UTF8.self) == #"{"period":"today"}"#)
     }
+
+    @Test func `health summary params default period to today`() throws {
+        let empty = try JSONDecoder().decode(
+            OpenClawHealthSummaryParams.self,
+            from: Data("{}".utf8))
+        #expect(empty.period == .today)
+        #expect(OpenClawHealthSummaryParams().period == .today)
+
+        let week = try JSONDecoder().decode(
+            OpenClawHealthSummaryParams.self,
+            from: Data(#"{"period":"week"}"#.utf8))
+        #expect(week.period == .week)
+        #expect(throws: (any Error).self) {
+            try JSONDecoder().decode(
+                OpenClawHealthSummaryParams.self,
+                from: Data(#"{"period":"year"}"#.utf8))
+        }
+    }
 }

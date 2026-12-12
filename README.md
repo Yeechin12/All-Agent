@@ -3,7 +3,8 @@
 个人 AI 助手 —— fork 自 [openclaw/openclaw](https://github.com/openclaw/openclaw)，
 魔改为「深度接入手机的个人 Agent」：Linux 常开服务器跑 Gateway（agent 后端），
 Android / iOS / watchOS 设备作为节点连接，对标并超越 Meta Muse
-（原生 API 直连做事，而非浏览器模拟；自托管，数据不过第三方）。
+（原生 API 直连做事，而非浏览器模拟；自托管，数据只经你自己的
+API key 发往你选的云端模型厂商）。
 
 ## 架构一览
 
@@ -16,7 +17,10 @@ watchOS 伴侣 App（自研，展示层：抬腕速览/快捷动作）
 ```
 
 设备端工具执行：Agent 推理要读手机数据时，Gateway 按能力路由到手机节点
-本地执行（EventKit / AccessibilityService / HealthKit），数据不出手机。
+本地执行（EventKit / AccessibilityService / HealthKit），结果回传 Gateway。
+需要说清的是：对话内容、以及 computer-use 时的手机截图，会经你自己的
+API key 发往云端模型厂商（视觉模型看截图才能决定点哪）；除此之外不经
+任何第三方中转，Gateway 与数据都跑在你自己的服务器上。
 
 ## 本 fork 的功能改动
 
@@ -36,6 +40,6 @@ Gateway 跑在自己的 Linux 服务器上（Docker Compose），详见
 
 ## 上游
 
-代码 fork 自 openclaw/openclaw（MIT），`origin` remote 保持指向上游，
-定期挑拣上游修复；本仓库的定制集中在 `all-agent-custom` /
-`all-agent-pr` 分支。
+代码 fork 自 openclaw/openclaw（MIT）。remote 约定：`origin` 指向本 fork，
+`upstream` 指向 openclaw/openclaw，定期 `git fetch upstream` 挑拣上游修复；
+本仓库的定制改动走 PR 合入 `main`。

@@ -491,6 +491,26 @@ if ! docker compose version >/dev/null 2>&1; then
   exit 1
 fi
 
+# Settings the operator already wrote into .env (bind mode, timezone,
+# sandbox) are authoritative when the shell does not override them.
+# Previously these were read from the shell only, so the defaults below
+# (bind=lan, no sandbox, empty timezone) silently replaced the operator's
+# .env values and upsert_env then wrote the defaults back over them.
+if [[ -z "${OPENCLAW_GATEWAY_BIND:-}" ]]; then
+  OPENCLAW_GATEWAY_BIND="$(read_setup_env_value "$ENV_FILE" OPENCLAW_GATEWAY_BIND)"
+  export OPENCLAW_GATEWAY_BIND
+fi
+if [[ -z "$TIMEZONE" ]]; then
+  TIMEZONE="$(read_setup_env_value "$ENV_FILE" OPENCLAW_TZ)"
+fi
+if [[ -z "${OPENCLAW_SANDBOX+x}" ]]; then
+  # Feed the saved value through RAW_SANDBOX_SETTING only, leaving
+  # OPENCLAW_SANDBOX unset so the preserve-existing-sandbox check below
+  # still runs. A saved opt-in enables the sandbox on first setup too,
+  # not just when an overlay already exists.
+  RAW_SANDBOX_SETTING="$(read_setup_env_value "$ENV_FILE" OPENCLAW_SANDBOX)"
+fi
+
 # A previously generated overlay and its saved opt-in belong to the existing
 # setup. An omitted flag must not rewrite that sandbox policy or socket mount.
 if [[ -z "${OPENCLAW_SANDBOX+x}" && -f "$SANDBOX_COMPOSE_FILE" ]] &&
@@ -578,7 +598,9 @@ export OPENCLAW_INSTALL_BROWSER="${OPENCLAW_INSTALL_BROWSER:-}"
 export OPENCLAW_EXTRA_MOUNTS="$EXTRA_MOUNTS"
 export OPENCLAW_HOME_VOLUME="$HOME_VOLUME_NAME"
 export OPENCLAW_ALLOW_INSECURE_PRIVATE_WS="${OPENCLAW_ALLOW_INSECURE_PRIVATE_WS:-}"
-export OPENCLAW_SANDBOX="$SANDBOX_ENABLED"
+# Preserve an explicit opt-out (e.g. OPENCLAW_SANDBOX=0 in .env) instead
+# of rewriting it to empty; an enabled sandbox always exports 1.
+export OPENCLAW_SANDBOX="${SANDBOX_ENABLED:-$RAW_SANDBOX_SETTING}"
 export OPENCLAW_DOCKER_SOCKET="$DOCKER_SOCKET_PATH"
 export OPENCLAW_DOCKER_SETUP=1
 export OPENCLAW_TZ="$TIMEZONE"

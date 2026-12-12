@@ -136,7 +136,26 @@ class SecurePrefsNotificationForwardingTest {
 
     assertFalse(prefs.notificationForwardingEnabled.value)
     assertFalse(policy.enabled)
-    assertEquals(NotificationPackageFilterMode.Blocklist, policy.mode)
+    assertEquals(NotificationPackageFilterMode.Allowlist, policy.mode)
+  }
+
+  @Test
+  fun getNotificationForwardingPolicy_corruptPackagesFailClosed() {
+    val context = RuntimeEnvironment.getApplication()
+    val plainPrefs = context.getSharedPreferences("openclaw.node", Context.MODE_PRIVATE)
+    plainPrefs.edit().clear().commit()
+    plainPrefs
+      .edit()
+      .putBoolean("notifications.forwarding.enabled", true)
+      .putString("notifications.forwarding.mode", "blocklist")
+      .putString("notifications.forwarding.packages", "{not json")
+      .commit()
+
+    val prefs = testPrefs(context)
+    val policy = prefs.getNotificationForwardingPolicy(appPackageName = "ai.openclaw.app")
+
+    // Corrupt package list disables forwarding instead of forwarding all.
+    assertFalse(policy.enabled)
   }
 
   @Test

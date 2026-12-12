@@ -1,5 +1,10 @@
 package ai.openclaw.app.node
 
+import ai.openclaw.app.NotificationForwardingPolicy
+import ai.openclaw.app.NotificationPackageFilterMode
+import ai.openclaw.app.SecurePrefs
+import ai.openclaw.app.allowsNotificationAction
+import ai.openclaw.app.allowsPackage
 import ai.openclaw.app.gateway.InvokeResult
 import ai.openclaw.app.nonBlankString
 import android.content.Context
@@ -21,15 +26,29 @@ class NotificationsHandler internal constructor(
   private val executeAction: (NotificationActionRequest) -> NotificationActionResult = {
     DeviceNotificationListenerService.executeAction(appContext, it)
   },
+  private val readPolicy: () -> NotificationForwardingPolicy = {
+    SecurePrefs(appContext).getNotificationForwardingPolicy(appPackageName = appContext.packageName)
+  },
 ) {
-  /** Lists the current listener snapshot after nudging Android to reconnect if needed. */
+  /**
+   * Lists notifications the forwarding policy allows the gateway to see.
+   * The pull path obeys the same consent boundary as pushed events:
+   * forwarding off (or a package outside the policy) means not listed.
+   */
   suspend fun handleNotificationsList(_paramsJson: String?): InvokeResult {
     val snapshot = readSnapshotWithRebind()
-    return InvokeResult.ok(snapshotPayloadJson(snapshot))
+    val policy = readPolicy()
+    val visible =
+      if (policy.enabled) {
+        snapshot.notifications.filter { policy.allowsPackage(it.packageName) }
+      } else {
+        emptyList()
+      }
+    return InvokeResult.ok(snapshotPayloadJson(snapshot, visible, forwardingEnabled = policy.enabled))
   }
 
   suspend fun handleNotificationsActions(paramsJson: String?): InvokeResult {
-    readSnapshotWithRebind()
+    val snapshot = readSnapshotWithRebind()
 
     val params =
       parseJsonParamsObject(paramsJson)
@@ -52,6 +71,29 @@ class NotificationsHandler internal constructor(
     val replyText = params.nonBlankString("replyText")
     if (action == NotificationActionKind.Reply && replyText.isNullOrBlank()) {
       return nodeInvokeError("INVALID_REQUEST", "replyText required for reply action")
+    }
+
+    // Policy gate before touching the notification. Reply/dismiss are write
+    // actions and require an explicit allowlist entry; blocklist mode is
+    // read-only. The listener service re-checks against the live
+    // StatusBarNotification, so a stale snapshot cannot widen access.
+    val policy = readPolicy()
+    val target = snapshot.notifications.firstOrNull { it.key == key }
+    if (target != null &&
+      !policy.allowsNotificationAction(target.packageName, write = action != NotificationActionKind.Open)
+    ) {
+      return nodeInvokeError(
+        "NOTIFICATIONS_FORBIDDEN",
+        "notification actions require forwarding enabled for this app" +
+          if (action != NotificationActionKind.Open && policy.mode != NotificationPackageFilterMode.Allowlist) {
+            "; reply/dismiss require allowlist mode"
+          } else {
+            ""
+          },
+      )
+    }
+    if (target == null && !policy.enabled) {
+      return nodeInvokeError("NOTIFICATIONS_FORBIDDEN", "notification forwarding is disabled in Settings")
     }
 
     val result =
@@ -87,11 +129,16 @@ class NotificationsHandler internal constructor(
     return snapshot
   }
 
-  private fun snapshotPayloadJson(snapshot: DeviceNotificationSnapshot): String =
+  private fun snapshotPayloadJson(
+    snapshot: DeviceNotificationSnapshot,
+    visible: List<DeviceNotificationEntry>,
+    forwardingEnabled: Boolean,
+  ): String =
     buildJsonObject {
       put("enabled", JsonPrimitive(snapshot.enabled))
       put("connected", JsonPrimitive(snapshot.connected))
-      put("count", JsonPrimitive(snapshot.notifications.size))
-      put("notifications", JsonArray(snapshot.notifications.map { it.toJsonObject() }))
+      put("forwardingEnabled", JsonPrimitive(forwardingEnabled))
+      put("count", JsonPrimitive(visible.size))
+      put("notifications", JsonArray(visible.map { it.toJsonObject() }))
     }.toString()
 }

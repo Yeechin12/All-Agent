@@ -106,7 +106,7 @@ struct WatchSessionActivationGateTests {
                 },
                 enqueue: { _ in
                     effects.withLock { $0.append("background") }
-                    return "transferUserInfo"
+                    return (transport: "transferUserInfo", queuedForDelivery: true)
                 })
         }
         defer {
@@ -615,5 +615,127 @@ struct WatchMessagingInboundTransportTests {
             await Task.yield()
         }
         try #require(recorder.snapshot().count == count)
+    }
+}
+
+@MainActor
+struct WatchRelayHardeningTests {
+    @Test func `oversize notify payload is truncated to the byte limit`() throws {
+        let payload: [String: Any] = [
+            "type": OpenClawWatchPayloadType.notify.rawValue,
+            "id": "notify-1",
+            "title": "Title",
+            "body": String(repeating: "b", count: 80_000),
+            "details": String(repeating: "d", count: 80_000),
+            "sentAtMs": Int64(123),
+        ]
+        let bounded = try WatchConnectivityTransport.boundedPayload(payload)
+        #expect(try WatchConnectivityTransport.serializedByteCount(bounded)
+            <= WatchConnectivityTransport.maxPayloadBytes)
+        #expect(bounded["id"] as? String == "notify-1")
+        #expect((bounded["body"] as? String)?.isEmpty == false)
+    }
+
+    @Test func `oversize non-notify payload is rejected instead of silently dropped`() {
+        let payload: [String: Any] = [
+            "type": OpenClawWatchPayloadType.execApprovalPrompt.rawValue,
+            "approval": ["commandText": String(repeating: "c", count: 80_000)],
+        ]
+        #expect(throws: WatchMessagingError.self) {
+            try WatchConnectivityTransport.boundedPayload(payload)
+        }
+    }
+
+    @Test func `small payload passes through unchanged`() throws {
+        let payload: [String: Any] = [
+            "type": OpenClawWatchPayloadType.notify.rawValue,
+            "title": "Hi",
+            "body": "There",
+        ]
+        let bounded = try WatchConnectivityTransport.boundedPayload(payload)
+        #expect(bounded["body"] as? String == "There")
+    }
+
+    @Test func `queued result reflects the enqueue outcome`() async throws {
+        let result = try await WatchConnectivityTransport.deliverPayload(
+            prepareSession: {},
+            sendImmediately: { _ in false },
+            enqueue: { _ in (transport: "transferUserInfo", queuedForDelivery: false) })
+        #expect(!result.deliveredImmediately)
+        #expect(!result.queuedForDelivery)
+        #expect(result.transport == "transferUserInfo")
+    }
+
+    @Test func `app command gate expires stale commands and dedupes by command id`() {
+        var gate = WatchAppCommandAdmissionGate()
+        let nowMs: Int64 = 1_000_000
+        func event(
+            _ id: String,
+            _ command: OpenClawWatchAppCommand,
+            sentAtMs: Int64?) -> WatchAppCommandEvent
+        {
+            WatchAppCommandEvent(
+                commandId: id,
+                command: command,
+                sessionKey: "main",
+                gatewayStableID: nil,
+                text: nil,
+                sentAtMs: sentAtMs,
+                transport: "transferUserInfo")
+        }
+        #expect(gate.admit(event("a", .startTalk, sentAtMs: nowMs - 29_000), nowMs: nowMs) == .admit)
+        #expect(gate.admit(event("a", .startTalk, sentAtMs: nowMs), nowMs: nowMs) == .duplicate)
+        #expect(gate.admit(event("b", .startTalk, sentAtMs: nowMs - 31_000), nowMs: nowMs) == .expired)
+        #expect(gate.admit(event("c", .openChat, sentAtMs: nowMs - 59_000), nowMs: nowMs) == .admit)
+        #expect(gate.admit(event("d", .openChat, sentAtMs: nowMs - 61_000), nowMs: nowMs) == .expired)
+        #expect(gate.admit(event("e", .openChat, sentAtMs: nil), nowMs: nowMs) == .expired)
+        #expect(gate.admit(event("f", .refresh, sentAtMs: nowMs - 3_600_000), nowMs: nowMs) == .admit)
+    }
+
+    @Test func `reply observation backoff doubles to a five minute cap`() {
+        #expect(WatchReplyCoordinator.observationBackoffSeconds(attempt: 0) == 5)
+        #expect(WatchReplyCoordinator.observationBackoffSeconds(attempt: 1) == 10)
+        #expect(WatchReplyCoordinator.observationBackoffSeconds(attempt: 3) == 40)
+        #expect(WatchReplyCoordinator.observationBackoffSeconds(attempt: 20) == 300)
+    }
+
+    @Test func `missing exec approval handler rejects instead of ACKing success`() async throws {
+        let transport = WatchConnectivityTransport()
+        let service = WatchMessagingService(transport: transport)
+        defer { withExtendedLifetime(service) {} }
+        // No setExecApprovalResolveHandler: custody cannot be taken.
+        let reply = await withCheckedContinuation { continuation in
+            transport.session(
+                WCSession.default,
+                didReceiveMessage: [
+                    "type": OpenClawWatchPayloadType.execApprovalResolve.rawValue,
+                    "replyId": "reply-1",
+                    "approvalId": "approval-1",
+                    "gatewayStableID": "gateway-1",
+                    "decision": OpenClawWatchExecApprovalDecision.deny.rawValue,
+                ],
+                replyHandler: { continuation.resume(returning: $0) })
+        }
+        #expect(reply["ok"] as? Bool == false)
+        #expect(reply["error"] as? String == "admission_unavailable")
+    }
+
+    @Test func `missing app command handler rejects instead of ACKing success`() async throws {
+        let transport = WatchConnectivityTransport()
+        let service = WatchMessagingService(transport: transport)
+        defer { withExtendedLifetime(service) {} }
+        let reply = await withCheckedContinuation { continuation in
+            transport.session(
+                WCSession.default,
+                didReceiveMessage: [
+                    "type": OpenClawWatchPayloadType.appCommand.rawValue,
+                    "command": OpenClawWatchAppCommand.openChat.rawValue,
+                    "commandId": "command-1",
+                    "sentAtMs": WatchMessagingPayloadCodec.nowMs(),
+                ],
+                replyHandler: { continuation.resume(returning: $0) })
+        }
+        #expect(reply["ok"] as? Bool == false)
+        #expect(reply["error"] as? String == "admission_unavailable")
     }
 }

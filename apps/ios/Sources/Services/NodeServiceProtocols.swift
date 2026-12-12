@@ -129,6 +129,58 @@ struct WatchAppCommandEvent: Codable, Equatable, Sendable {
     var transport: String
 }
 
+/// Admission gate for ephemeral Watch app commands. Interactive delivery can
+/// fall back to a durable transferUserInfo copy that arrives long after the
+/// user tapped, so time-sensitive commands expire and every command ID is
+/// admitted at most once within a bounded recent window.
+struct WatchAppCommandAdmissionGate {
+    enum Decision: Equatable {
+        case admit
+        case duplicate
+        case expired
+    }
+
+    static let maxRecentCommandIDs = 128
+    /// A sentAtMs further than this ahead of the phone clock cannot be
+    /// trusted as fresh; paired-device clock skew is normally seconds.
+    static let maxFutureSkewMs: Int64 = 60_000
+
+    private var recentCommandIDs: [String] = []
+
+    static func ttlMs(for command: OpenClawWatchAppCommand) -> Int64? {
+        switch command {
+        case .startTalk:
+            30_000
+        case .openChat:
+            60_000
+        case .refresh, .sendChat, .stopTalk:
+            nil
+        }
+    }
+
+    mutating func admit(_ event: WatchAppCommandEvent, nowMs: Int64) -> Decision {
+        if self.recentCommandIDs.contains(event.commandId) {
+            return .duplicate
+        }
+        if let ttlMs = Self.ttlMs(for: event.command) {
+            // Shipped Watch builds always stamp sentAtMs; an undated
+            // time-sensitive command cannot prove it is still fresh.
+            guard let sentAtMs = event.sentAtMs,
+                  sentAtMs <= nowMs + Self.maxFutureSkewMs,
+                  nowMs - sentAtMs <= ttlMs
+            else {
+                return .expired
+            }
+        }
+        self.recentCommandIDs.append(event.commandId)
+        if self.recentCommandIDs.count > Self.maxRecentCommandIDs {
+            self.recentCommandIDs.removeFirst(
+                self.recentCommandIDs.count - Self.maxRecentCommandIDs)
+        }
+        return .admit
+    }
+}
+
 typealias WatchNotificationSendResult = OpenClawWatchNotifyPayload
 
 protocol WatchMessagingServicing: AnyObject, Sendable {
@@ -139,11 +191,16 @@ protocol WatchMessagingServicing: AnyObject, Sendable {
     func setChatDeliveryReceiptAckHandler(
         _ handler: (@Sendable (OpenClawWatchChatDeliveryReceiptAck) async throws -> Void)?)
     func setLegacyChatRejectedHandler(_ handler: (@Sendable () -> Void)?)
-    func setExecApprovalResolveHandler(_ handler: (@Sendable (WatchExecApprovalResolveEvent) -> Void)?)
+    /// Returning is the admission ACK: the handler must durably enqueue the
+    /// decision before returning, and throw when it cannot take custody.
+    func setExecApprovalResolveHandler(
+        _ handler: (@Sendable (WatchExecApprovalResolveEvent) async throws -> Void)?)
     func setExecApprovalSnapshotRequestHandler(
         _ handler: (@Sendable (WatchExecApprovalSnapshotRequestEvent) -> Void)?)
     func setAppSnapshotRequestHandler(_ handler: (@Sendable (WatchAppSnapshotRequestEvent) -> Void)?)
-    func setAppCommandHandler(_ handler: (@Sendable (WatchAppCommandEvent) -> Void)?)
+    /// Returning ACKs admission (including a logged TTL/duplicate drop);
+    /// throw only when no handler took custody of the command.
+    func setAppCommandHandler(_ handler: (@Sendable (WatchAppCommandEvent) async throws -> Void)?)
     func sendDirectNodeSetup(setupCode: String) async throws -> WatchNotificationSendResult
     func sendNotification(
         id: String,

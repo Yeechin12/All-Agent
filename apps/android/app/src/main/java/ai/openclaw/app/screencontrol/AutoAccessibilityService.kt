@@ -87,19 +87,25 @@ class AutoAccessibilityService : AccessibilityService() {
             )
             .build()
 
-        val accepted = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    onResult?.invoke(true)
-                }
+        val accepted = try {
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onResult?.invoke(true)
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    onResult?.invoke(false)
-                }
-            },
-            main,
-        )
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        onResult?.invoke(false)
+                    }
+                },
+                main,
+            )
+        } catch (t: Throwable) {
+            // Service unbinding mid-gesture etc.: report failure, never throw
+            // through the invoke path as an untyped error.
+            false
+        }
 
         if (!accepted) onResult?.invoke(false)
     }
@@ -112,9 +118,13 @@ class AutoAccessibilityService : AccessibilityService() {
      * unauthorized, rate-limited, or the window is FLAG_SECURE.
      */
     fun screenshot(onResult: (Bitmap?) -> Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            screenshotApi30(onResult)
-        } else {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                screenshotApi30(onResult)
+            } else {
+                onResult(null)
+            }
+        } catch (t: Throwable) {
             onResult(null)
         }
     }
@@ -147,39 +157,87 @@ class AutoAccessibilityService : AccessibilityService() {
 
     // ------------------------------------------------------------ global actions
 
-    fun back(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+    fun back(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
 
-    fun home(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
+    fun home(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }.getOrDefault(false)
 
-    fun recents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
+    fun recents(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_RECENTS) }.getOrDefault(false)
 
     // ------------------------------------------------- node-level operations
 
-    /** Writes text into the currently focused input field (ACTION_SET_TEXT). */
+    /**
+     * Writes text into the currently focused input field (ACTION_SET_TEXT).
+     * Uses the service-level focus search so split-screen/floating windows
+     * work, refuses password fields, and re-checks focus right before acting
+     * so text cannot land in a field that lost focus in between.
+     */
     fun setText(text: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        val args = Bundle().apply {
-            putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                text,
-            )
+        val focused = try {
+            findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        } catch (t: Throwable) {
+            null
+        } ?: return false
+        try {
+            if (focused.isPassword || !focused.isEditable) return false
+            val packageName = focused.packageName?.toString()
+            if (!focused.refresh()) return false
+            if (!focused.isFocused || focused.isPassword) return false
+            if (focused.packageName?.toString() != packageName) return false
+            val args = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    text,
+                )
+            }
+            return try {
+                focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            } catch (t: Throwable) {
+                false
+            }
+        } finally {
+            recycleQuietly(focused)
         }
-        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
     /** Clicks the nearest visible control matching [text], if any. */
     fun clickText(text: String): Boolean {
         val root = rootInActiveWindow ?: return false
-        for (node in root.findAccessibilityNodeInfosByText(text)) {
-            var current: AccessibilityNodeInfo? = node
-            while (current != null) {
-                if (current.isClickable) {
-                    return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                }
-                current = current.parent
+        try {
+            val matches = try {
+                root.findAccessibilityNodeInfosByText(text)
+            } catch (t: Throwable) {
+                return false
             }
+            for (node in matches) {
+                val chain = mutableListOf<AccessibilityNodeInfo>()
+                try {
+                    var current: AccessibilityNodeInfo? = node
+                    while (current != null) {
+                        chain.add(current)
+                        if (current.isClickable) {
+                            return try {
+                                current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                            } catch (t: Throwable) {
+                                false
+                            }
+                        }
+                        current = current.parent
+                    }
+                } finally {
+                    // node itself is in chain; recycle every collected node once.
+                    chain.forEach(::recycleQuietly)
+                }
+            }
+            return false
+        } finally {
+            recycleQuietly(root)
         }
-        return false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun recycleQuietly(node: AccessibilityNodeInfo) {
+        // Node pooling still applies on API 31-32 (minSdk 31); recycle is a
+        // no-op on newer versions.
+        runCatching { node.recycle() }
     }
 }

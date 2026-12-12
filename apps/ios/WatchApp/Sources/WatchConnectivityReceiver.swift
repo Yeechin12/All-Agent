@@ -158,8 +158,16 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
             return Self.unavailableResult(OpenClawWatchChatDeliveryError(
                 code: "upgrade_required", message: "Save Watch chat through its delivery journal before sending."))
         }
+        // startTalk/openChat are only meaningful right now. Queueing them in
+        // transferUserInfo would deliver a stale tap minutes or hours later
+        // (the phone also drops them past their TTL), so they travel
+        // interactively or not at all.
+        let ephemeral = message.command == .startTalk || message.command == .openChat
         return await self.withActivatedSession { session in
-            await self.sendPayload(Self.encodeAppCommandPayload(message), session: session)
+            await self.sendPayload(
+                Self.encodeAppCommandPayload(message),
+                session: session,
+                allowQueuedDelivery: !ephemeral)
         }
     }
 
@@ -241,6 +249,7 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
     private func sendPayload(
         _ payload: [String: Any],
         session: WCSession,
+        allowQueuedDelivery: Bool = true,
         isolation: isolated (any Actor)? = #isolation) async -> WatchReplySendResult
     {
         var requiresCanonicalReadback = false
@@ -259,7 +268,21 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
             }
         }
 
-        _ = session.transferUserInfo(payload)
+        guard allowQueuedDelivery else {
+            return WatchReplySendResult(
+                delivery: .notSent,
+                errorMessage: "iPhone is not reachable. Try again when it is nearby.",
+                requiresCanonicalReadback: requiresCanonicalReadback)
+        }
+        let transfer = session.transferUserInfo(payload)
+        let queued = transfer.isTransferring
+            || session.outstandingUserInfoTransfers.contains { $0 === transfer }
+        guard queued else {
+            return WatchReplySendResult(
+                delivery: .notSent,
+                errorMessage: "The message could not be queued for delivery.",
+                requiresCanonicalReadback: requiresCanonicalReadback)
+        }
         return WatchReplySendResult(
             delivery: .queued,
             errorMessage: nil,
@@ -620,6 +643,19 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
 
     func session(_: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         self.consumeIncomingPayload(userInfo, transport: "transferUserInfo")
+    }
+
+    func session(
+        _: WCSession,
+        didFinish userInfoTransfer: WCSessionUserInfoTransfer,
+        error: (any Error)?)
+    {
+        guard let error else { return }
+        let type = userInfoTransfer.userInfo["type"] as? String ?? "unknown"
+        Logger(subsystem: "ai.openclaw.watch", category: "messaging")
+            .error(
+                "transferUserInfo failed type=\(type, privacy: .public): "
+                    + "\(error.localizedDescription, privacy: .public)")
     }
 
     func session(_: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {

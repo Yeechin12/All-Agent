@@ -1,5 +1,6 @@
 import Foundation
 import OpenClawKit
+import UIKit
 import Testing
 import WebKit
 @testable import OpenClaw
@@ -327,4 +328,71 @@ struct IOSDeviceSettingsBridgeTests {
         #expect(completed == ["active", "pending", "replacement"])
         #expect(errors.count == 2)
     }
+
+    @Test func `web changes require the foreground so prompts never start in the background`() {
+        #expect(IOSDeviceSettingsBridge.requiresForeground(.set(.healthSummaryEnabled, .boolean(true))))
+        #expect(IOSDeviceSettingsBridge.requiresForeground(.requestPermission(.camera)))
+        #expect(!IOSDeviceSettingsBridge.requiresForeground(.status))
+    }
+
+    @Test func `consent presenter fails closed instead of hanging without a presenter`() async {
+        let presenter = IOSDeviceSettingsConsentPresenter()
+        #expect(!IOSDeviceSettingsConsentPresenter.canPresent(from: UIViewController()))
+        #expect(await presenter.confirm(.healthSummary, from: nil) == false)
+        #expect(await presenter.confirm(.healthSummary, source: .webDashboard, from: UIView()) == false)
+        let cancelled = Task { await presenter.confirm(.healthSummary, from: UIView()) }
+        cancelled.cancel()
+        #expect(await cancelled.value == false)
+    }
+
+    @Test func `scene phase gates prompt initiation but never discards an authorized commit`() async throws {
+        let model = NodeAppModel(audioAdmissionInitiallyAllowed: false)
+        let previous = UserDefaults.standard.object(forKey: "camera.enabled")
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: "camera.enabled")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "camera.enabled")
+            }
+        }
+        let gate = ConsentGateBox()
+        let blocked = try await IOSDeviceSettingsActions.set(
+            .cameraEnabled,
+            value: .boolean(true),
+            appModel: model,
+            appearanceModel: AppAppearanceModel(),
+            confirm: { _ in
+                gate.confirmCount += 1
+                return true
+            },
+            isCurrent: { true },
+            canInitiate: { gate.canInitiate })
+        #expect(!blocked)
+        #expect(gate.confirmCount == 0)
+
+        // The scene goes inactive after consent (lock screen, Notification
+        // Center, the OS prompt itself); the authorized result still commits.
+        gate.canInitiate = true
+        let committed = try await IOSDeviceSettingsActions.set(
+            .cameraEnabled,
+            value: .boolean(true),
+            appModel: model,
+            appearanceModel: AppAppearanceModel(),
+            confirm: { _ in
+                gate.confirmCount += 1
+                gate.canInitiate = false
+                return true
+            },
+            isCurrent: { true },
+            canInitiate: { gate.canInitiate })
+        #expect(committed)
+        #expect(gate.confirmCount == 1)
+        #expect(UserDefaults.standard.bool(forKey: "camera.enabled"))
+    }
+}
+
+@MainActor
+private final class ConsentGateBox {
+    var canInitiate = false
+    var confirmCount = 0
 }

@@ -792,10 +792,10 @@ private final class MockWatchMessagingService: @preconcurrency WatchMessagingSer
     private var chatDeliveryHandler: (@Sendable (OpenClawWatchChatDeliveryCommand) async throws -> Void)?
     private var chatReceiptAckHandler: (@Sendable (OpenClawWatchChatDeliveryReceiptAck) async throws -> Void)?
     private var legacyChatRejectedHandler: (@Sendable () -> Void)?
-    private var execApprovalResolveHandler: (@Sendable (WatchExecApprovalResolveEvent) -> Void)?
+    private var execApprovalResolveHandler: (@Sendable (WatchExecApprovalResolveEvent) async throws -> Void)?
     private var execApprovalSnapshotRequestHandler: (@Sendable (WatchExecApprovalSnapshotRequestEvent) -> Void)?
     private var appSnapshotRequestHandler: (@Sendable (WatchAppSnapshotRequestEvent) -> Void)?
-    private var appCommandHandler: (@Sendable (WatchAppCommandEvent) -> Void)?
+    private var appCommandHandler: (@Sendable (WatchAppCommandEvent) async throws -> Void)?
 
     func status() async -> WatchMessagingStatus {
         self.currentStatus
@@ -826,7 +826,9 @@ private final class MockWatchMessagingService: @preconcurrency WatchMessagingSer
         self.legacyChatRejectedHandler = handler
     }
 
-    func setExecApprovalResolveHandler(_ handler: (@Sendable (WatchExecApprovalResolveEvent) -> Void)?) {
+    func setExecApprovalResolveHandler(
+        _ handler: (@Sendable (WatchExecApprovalResolveEvent) async throws -> Void)?)
+    {
         self.execApprovalResolveHandler = handler
     }
 
@@ -840,7 +842,7 @@ private final class MockWatchMessagingService: @preconcurrency WatchMessagingSer
         self.appSnapshotRequestHandler = handler
     }
 
-    func setAppCommandHandler(_ handler: (@Sendable (WatchAppCommandEvent) -> Void)?) {
+    func setAppCommandHandler(_ handler: (@Sendable (WatchAppCommandEvent) async throws -> Void)?) {
         self.appCommandHandler = handler
     }
 
@@ -949,8 +951,8 @@ private final class MockWatchMessagingService: @preconcurrency WatchMessagingSer
         self.legacyChatRejectedHandler?()
     }
 
-    func emitExecApprovalResolve(_ event: WatchExecApprovalResolveEvent) {
-        self.execApprovalResolveHandler?(event)
+    func emitExecApprovalResolve(_ event: WatchExecApprovalResolveEvent) async {
+        try? await self.execApprovalResolveHandler?(event)
     }
 
     func emitExecApprovalSnapshotRequest(_ event: WatchExecApprovalSnapshotRequestEvent) {
@@ -961,8 +963,8 @@ private final class MockWatchMessagingService: @preconcurrency WatchMessagingSer
         self.appSnapshotRequestHandler?(event)
     }
 
-    func emitAppCommand(_ event: WatchAppCommandEvent) {
-        self.appCommandHandler?(event)
+    func emitAppCommand(_ event: WatchAppCommandEvent) async {
+        try? await self.appCommandHandler?(event)
     }
 }
 
@@ -2571,7 +2573,7 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
                 host: "gateway-b",
                 expiresAtMs: nil)))
 
-        watchService.emitExecApprovalResolve(WatchExecApprovalResolveEvent(
+        await watchService.emitExecApprovalResolve(WatchExecApprovalResolveEvent(
             replyId: "stale-watch-reply",
             approvalId: "shared-approval-id",
             gatewayStableID: gatewayA.effectiveStableID,
@@ -6597,34 +6599,97 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
         let talkMode = TalkModeManager(allowSimulatorCapture: true)
         let appModel = NodeAppModel(watchMessagingService: watchService, talkMode: talkMode)
 
-        watchService.emitAppCommand(
-            makeWatchAppCommand("watch-start-talk", .startTalk, sentAt: 123))
+        await watchService.emitAppCommand(
+            makeWatchAppCommand("watch-start-talk", .startTalk, sentAt: WatchMessagingPayloadCodec.nowMs()))
         await Task.yield()
 
         #expect(appModel.talkMode.isEnabled == true)
-        #expect(watchService.lastSentAppSnapshot?.talkEnabled == true)
+        #expect(await waitForMainActorWork { watchService.lastSentAppSnapshot?.talkEnabled == true })
 
-        watchService.emitAppCommand(
-            makeWatchAppCommand("watch-stop-talk", .stopTalk, sentAt: 124))
+        await watchService.emitAppCommand(
+            makeWatchAppCommand("watch-stop-talk", .stopTalk, sentAt: WatchMessagingPayloadCodec.nowMs()))
         await Task.yield()
 
         #expect(appModel.talkMode.isEnabled == false)
-        #expect(watchService.lastSentAppSnapshot?.talkEnabled == false)
+        #expect(await waitForMainActorWork { watchService.lastSentAppSnapshot?.talkEnabled == false })
     }
 
     @Test @MainActor func `watch app command opens chat session on phone model`() async {
         let (watchService, appModel) = makeWatchModel()
 
-        watchService.emitAppCommand(
+        await watchService.emitAppCommand(
             makeWatchAppCommand(
                 "watch-open-chat",
                 .openChat,
                 session: "incident-42",
-                sentAt: 125))
+                sentAt: WatchMessagingPayloadCodec.nowMs()))
         await Task.yield()
 
         #expect(appModel.chatSessionKey == "incident-42")
-        #expect(watchService.lastSentAppSnapshot?.sessionKey == "incident-42")
+        #expect(await waitForMainActorWork { watchService.lastSentAppSnapshot?.sessionKey == "incident-42" })
+    }
+
+    @Test @MainActor func `expired and duplicate watch app commands are dropped`() async {
+        let (watchService, appModel) = makeWatchModel()
+        let opened = appModel.openChatRequestID
+        let nowMs = WatchMessagingPayloadCodec.nowMs()
+
+        // A startTalk/openChat copy delivered long after the tap must not fire.
+        await watchService.emitAppCommand(makeWatchAppCommand(
+            "watch-open-chat-expired", .openChat, session: "stale-session",
+            sentAt: nowMs - 61_000, transport: "transferUserInfo"))
+        await watchService.emitAppCommand(makeWatchAppCommand(
+            "watch-start-talk-expired", .startTalk, sentAt: nowMs - 31_000,
+            transport: "transferUserInfo"))
+        #expect(appModel.openChatRequestID == opened)
+        #expect(appModel.chatSessionKey != "stale-session")
+        #expect(!appModel.talkMode.isEnabled)
+
+        // The same commandId delivered twice (interactive + queued copy)
+        // executes once.
+        let fresh = makeWatchAppCommand(
+            "watch-open-chat-once", .openChat, session: "fresh-session", sentAt: nowMs)
+        await watchService.emitAppCommand(fresh)
+        #expect(appModel.openChatRequestID == opened + 1)
+        await watchService.emitAppCommand(fresh)
+        #expect(appModel.openChatRequestID == opened + 1)
+    }
+
+    @Test @MainActor func `watch exec approval admission persists before returning`() async throws {
+        NodeAppModel._test_resetPersistedWatchExecApprovalBridgeState()
+        defer { NodeAppModel._test_resetPersistedWatchExecApprovalBridgeState() }
+        let (watchService, appModel) = makeWatchModel()
+        _ = watchService
+        let event = WatchExecApprovalResolveEvent(
+            replyId: "admission-reply",
+            approvalId: "admission-approval",
+            gatewayStableID: "admission-gateway",
+            decision: .deny,
+            sentAtMs: WatchMessagingPayloadCodec.nowMs(),
+            transport: "sendMessage")
+        // No gateway route is configured: admission must still take durable
+        // custody (the ACK boundary) instead of resolving or dropping it.
+        try await appModel.admitWatchExecApprovalResolve(event)
+        let bridgeData = try #require(
+            UserDefaults.standard.data(forKey: "watch.execApproval.bridge.state.v1"))
+        struct BridgeState: Decodable {
+            struct Resolution: Decodable { let replyId: String }
+            let pendingResolutions: [Resolution]
+        }
+        let bridge = try JSONDecoder().decode(BridgeState.self, from: bridgeData)
+        #expect(bridge.pendingResolutions.map(\.replyId) == ["admission-reply"])
+
+        // An unscoped legacy decision cannot be custodied and must throw so
+        // the Watch receives an explicit failure, not a success ACK.
+        await #expect(throws: WatchMessagingError.self) {
+            try await appModel.admitWatchExecApprovalResolve(WatchExecApprovalResolveEvent(
+                replyId: "legacy-reply",
+                approvalId: "unknown-approval",
+                gatewayStableID: nil,
+                decision: .allowOnce,
+                sentAtMs: WatchMessagingPayloadCodec.nowMs(),
+                transport: "sendMessage"))
+        }
     }
 
     @Test(arguments: [OpenClawWatchAppCommand.openChat, .startTalk]) @MainActor
@@ -6661,9 +6726,9 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
         model.setTalkEnabled(false)
         let opened = model.openChatRequestID
 
-        messaging.emitAppCommand(makeWatchAppCommand(
+        await messaging.emitAppCommand(makeWatchAppCommand(
             "startup-tagged-action", command, session: "watch-requested-session",
-            gateway: stableID, sentAt: 125, transport: "transferUserInfo"))
+            gateway: stableID, sentAt: WatchMessagingPayloadCodec.nowMs(), transport: "transferUserInfo"))
         try #require(await waitForMainActorWork { messaging.lastSentAppSnapshot != nil })
         #expect(model.openChatRequestID == opened)
         #expect(model.chatSessionKey == model.mainSessionKey)
@@ -6672,9 +6737,9 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
 
         // The same tagged target is valid once an actual connection config owns it.
         configureMockApprovalRoute(model, stableID: stableID)
-        messaging.emitAppCommand(makeWatchAppCommand(
+        await messaging.emitAppCommand(makeWatchAppCommand(
             "configured-tagged-action", command, session: "watch-requested-session",
-            gateway: stableID, sentAt: 126, transport: "transferUserInfo"))
+            gateway: stableID, sentAt: WatchMessagingPayloadCodec.nowMs(), transport: "transferUserInfo"))
         try #require(await waitForMainActorWork {
             command == .openChat ? model.openChatRequestID == opened + 1 : model.talkMode.isEnabled
         })
@@ -6692,13 +6757,13 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
         appModel.setTalkEnabled(false)
 
         for command in [OpenClawWatchAppCommand.openChat, .startTalk] {
-            watchService.emitAppCommand(
+            await watchService.emitAppCommand(
                 makeWatchAppCommand(
                     "watch-stale-\(command.rawValue)",
                     command,
                     session: "stale-session",
                     gateway: "gateway-stale",
-                    sentAt: 125,
+                    sentAt: WatchMessagingPayloadCodec.nowMs(),
                     transport: "transferUserInfo"))
             await Task.yield()
         }
@@ -6707,13 +6772,13 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
         #expect(appModel.talkMode.isEnabled == false)
 
         appModel.setTalkEnabled(true)
-        watchService.emitAppCommand(
+        await watchService.emitAppCommand(
             makeWatchAppCommand(
                 "watch-stale-stop-talk",
                 .stopTalk,
                 session: "stale-session",
                 gateway: "gateway-stale",
-                sentAt: 126,
+                sentAt: WatchMessagingPayloadCodec.nowMs(),
                 transport: "transferUserInfo"))
         await Task.yield()
 
@@ -6724,12 +6789,12 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
         let (watchService, appModel) = makeWatchModel()
         appModel.enterAppleReviewDemoMode()
         let opened = appModel.openChatRequestID
-        watchService.emitAppCommand(makeWatchAppCommand(
+        await watchService.emitAppCommand(makeWatchAppCommand(
             "old-watch-chat",
             .sendChat,
             gateway: AppleReviewDemoMode.gatewayID,
             text: "Do not retarget legacy work",
-            sentAt: 126))
+            sentAt: WatchMessagingPayloadCodec.nowMs()))
         let rejected = await waitForMainActorWork { appModel.watchChatDeliveryWarning != nil }
         #expect(rejected)
         #expect(appModel.openChatRequestID == opened)
@@ -7260,7 +7325,7 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
                 admissionWarning = try #require(model.watchChatDeliveryWarning)
             }
             let previousSnapshotID = messaging.lastSentAppSnapshot?.snapshotId
-            messaging.emitAppCommand(makeWatchAppCommand(
+            await messaging.emitAppCommand(makeWatchAppCommand(
                 UUID().uuidString, .refresh, sentAt: WatchMessagingPayloadCodec.nowMs()))
             try #require(await waitForMainActorWork {
                 guard let snapshot = messaging.lastSentAppSnapshot else { return false }
@@ -7501,7 +7566,7 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
                     },
                     enqueue: { @Sendable _ in
                         Issue.record("Failed activation or retired delivery must not enqueue a background transfer")
-                        return "transferUserInfo"
+                        return (transport: "transferUserInfo", queuedForDelivery: true)
                     })
             }
             await fixture.coordinator.resume(gatewayStableID: nil)
@@ -8134,7 +8199,7 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
             messaging.emitAppSnapshotRequest(.init(
                 requestId: UUID().uuidString, sentAtMs: WatchMessagingPayloadCodec.nowMs(), transport: "sendMessage"))
         default:
-            messaging.emitAppCommand(makeWatchAppCommand(
+            await messaging.emitAppCommand(makeWatchAppCommand(
                 "receipt-refresh", .refresh, sentAt: WatchMessagingPayloadCodec.nowMs()))
         }
         let retried = await waitForMainActorWork {

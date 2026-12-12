@@ -48,4 +48,58 @@ struct HealthSummaryServiceTests {
         #expect(abs(duration - 3 * 60 * 60) < 0.001)
         #expect(HealthSummaryService.mergedDuration(intervals: [], clippedTo: range) == nil)
     }
+
+    @Test func `sleep duration subtracts awake segments over a whole-night asleep interval`() throws {
+        let formatter = ISO8601DateFormatter()
+        let range = try DateInterval(
+            start: #require(formatter.date(from: "2026-07-12T00:00:00Z")),
+            end: #require(formatter.date(from: "2026-07-12T12:00:00Z")))
+        // Third-party app: one 00:00-08:00 asleep interval, awake 02:00-02:30
+        // and 05:00-05:15 written on top. Net sleep is 7h15m, not 8h.
+        let asleep = try [DateInterval(
+            start: #require(formatter.date(from: "2026-07-12T00:00:00Z")),
+            end: #require(formatter.date(from: "2026-07-12T08:00:00Z")))]
+        let awake = try [
+            DateInterval(
+                start: #require(formatter.date(from: "2026-07-12T02:00:00Z")),
+                end: #require(formatter.date(from: "2026-07-12T02:30:00Z"))),
+            DateInterval(
+                start: #require(formatter.date(from: "2026-07-12T05:00:00Z")),
+                end: #require(formatter.date(from: "2026-07-12T05:15:00Z"))),
+        ]
+
+        let duration = try #require(HealthSummaryService.sleepDurationSeconds(
+            asleep: asleep,
+            awake: awake,
+            clippedTo: range))
+        #expect(abs(duration - 7.25 * 60 * 60) < 0.001)
+        // No awake segments: unchanged. Fully awake: nil, not zero-length sleep.
+        let plain = try #require(HealthSummaryService.sleepDurationSeconds(
+            asleep: asleep,
+            awake: [],
+            clippedTo: range))
+        #expect(abs(plain - 8 * 60 * 60) < 0.001)
+        #expect(HealthSummaryService.sleepDurationSeconds(
+            asleep: asleep,
+            awake: asleep,
+            clippedTo: range) == nil)
+    }
+
+    @Test func `health errors map to stable codes`() {
+        let locked = HealthSummaryService.mappedHealthError(NSError(
+            domain: HKErrorDomain,
+            code: HKError.Code.errorHealthDataUnavailable.rawValue)) as NSError
+        #expect(locked.localizedDescription.hasPrefix("HEALTH_LOCKED:"))
+
+        let denied = HealthSummaryService.mappedHealthError(NSError(
+            domain: HKErrorDomain,
+            code: HKError.Code.errorAuthorizationDenied.rawValue)) as NSError
+        #expect(denied.localizedDescription.hasPrefix("HEALTH_UNAUTHORIZED:"))
+
+        let other = HealthSummaryService.mappedHealthError(NSError(
+            domain: "Other",
+            code: 9,
+            userInfo: [NSLocalizedDescriptionKey: "boom"])) as NSError
+        #expect(other.localizedDescription.hasPrefix("HEALTH_UNAVAILABLE:"))
+    }
 }

@@ -28,32 +28,46 @@ enum HealthAuthorization {
         ]
     }
 
+    /// Coalesces concurrent enable() calls so HealthKit never sees two
+    /// requestAuthorization prompts at once (e.g. a cancelled web request
+    /// racing a fresh native toggle).
+    @MainActor private static var enableInFlight: (token: UUID, task: Task<Bool, Never>)?
+
     @MainActor
-    static func enable(isCurrent: @MainActor () -> Bool = { true }) async throws {
+    static func enable(isCurrent: @escaping @MainActor @Sendable () -> Bool = { true }) async throws {
         guard self.isAvailable else {
             throw NSError(domain: "Health", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Health data is unavailable on this device.",
+                NSLocalizedDescriptionKey: "HEALTH_UNAVAILABLE: Health data is unavailable on this device.",
             ])
         }
-        let store = HKHealthStore()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            // The async HealthKit overlay leaves the main actor before starting the OS request.
-            guard !Task.isCancelled, isCurrent() else {
-                continuation.resume(throwing: CancellationError())
-                return
-            }
-            store.requestAuthorization(toShare: [], read: self.readTypes) { [store] success, error in
-                defer { withExtendedLifetime(store) {} }
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if success {
-                    continuation.resume()
-                } else {
-                    continuation.resume(throwing: NSError(
-                        domain: HKErrorDomain,
-                        code: HKError.Code.unknownError.rawValue))
+        let granted: Bool
+        if let inFlight = self.enableInFlight {
+            granted = await inFlight.task.value
+        } else {
+            let store = HKHealthStore()
+            let readTypes = self.readTypes
+            let task = Task { @MainActor in
+                await PermissionRequestBridge.awaitRequest(isCurrent: isCurrent) { completion in
+                    store.requestAuthorization(toShare: [], read: readTypes) { success, error in
+                        completion(success && error == nil)
+                    }
                 }
             }
+            let token = UUID()
+            self.enableInFlight = (token, task)
+            granted = await task.value
+            if self.enableInFlight?.token == token {
+                self.enableInFlight = nil
+            }
+        }
+        guard granted else {
+            if Task.isCancelled || !isCurrent() {
+                throw CancellationError()
+            }
+            throw NSError(domain: "Health", code: 3, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "HEALTH_UNAUTHORIZED: HealthKit authorization was not granted.",
+            ])
         }
         guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
         // HealthKit intentionally does not reveal read denial. This flag records only
@@ -74,6 +88,46 @@ actor HealthSummaryService: HealthSummaryServicing {
     private let healthStore = HKHealthStore()
 
     func summary(params: OpenClawHealthSummaryParams) async throws -> OpenClawHealthSummaryPayload {
+        do {
+            return try await self.summaryImpl(params: params)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw Self.mappedHealthError(error)
+        }
+    }
+
+    /// Stable, machine-readable health error codes so the agent can tell
+    /// "switch off" from "phone locked" from "not authorized" instead of
+    /// blindly retrying. Message prefixes follow the CAMERA_DISABLED /
+    /// LOCATION_DISABLED convention used by other node commands.
+    static func mappedHealthError(_ error: any Error) -> any Error {
+        let nsError = error as NSError
+        if nsError.domain == "Health" {
+            return error
+        }
+        guard nsError.domain == HKErrorDomain,
+              let code = HKError.Code(rawValue: nsError.code)
+        else {
+            return NSError(domain: "Health", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "HEALTH_UNAVAILABLE: \(error.localizedDescription)",
+            ])
+        }
+        let message: String
+        switch code {
+        case .errorHealthDataUnavailable, .errorDatabaseInaccessible:
+            message = "HEALTH_LOCKED: Health data is unavailable while the device is locked; retry after unlock"
+        case .errorAuthorizationDenied, .errorAuthorizationNotDetermined:
+            message = "HEALTH_UNAUTHORIZED: HealthKit read authorization is not granted"
+        default:
+            message = "HEALTH_UNAVAILABLE: \(error.localizedDescription)"
+        }
+        return NSError(domain: "Health", code: 4, userInfo: [
+            NSLocalizedDescriptionKey: message,
+        ])
+    }
+
+    private func summaryImpl(params: OpenClawHealthSummaryParams) async throws -> OpenClawHealthSummaryPayload {
         guard HealthAuthorization.isEnabled else {
             throw NSError(domain: "Health", code: 2, userInfo: [
                 NSLocalizedDescriptionKey:
@@ -91,7 +145,7 @@ actor HealthSummaryService: HealthSummaryServicing {
         let hrv = try await self.hrv(in: range)
         let oxygenSaturation = try await self.oxygenSaturation(in: range)
         let sleepStageMinutes = try await self.sleepStageMinutes(in: range)
-        let heartRateZoneMinutes = try await self.heartRateZoneMinutes(
+        let heartRateZones = try await self.heartRateZoneMinutes(
             in: range,
             restingHeartRate: restingHeartRate)
         let daily = try await self.dailySeries(
@@ -113,7 +167,8 @@ actor HealthSummaryService: HealthSummaryServicing {
             hrvMs: hrv.map { ($0 * 10).rounded() / 10 },
             oxygenSaturationPercent: oxygenSaturation.map { Self.roundedPercent($0) },
             sleepStageMinutes: sleepStageMinutes,
-            heartRateZoneMinutes: heartRateZoneMinutes,
+            heartRateZoneMinutes: heartRateZones?.minutes,
+            heartRateZoneAnchorSource: heartRateZones?.anchorSource,
             daily: daily)
     }
 
@@ -191,6 +246,51 @@ actor HealthSummaryService: HealthSummaryServicing {
         let merged = Self.mergedIntervals(intervals: intervals, clippedTo: range)
         guard !merged.isEmpty else { return nil }
         return merged.reduce(0) { $0 + $1.duration }
+    }
+
+    /// Interval difference: merged `intervals` minus merged `subtracting`.
+    /// Third-party sleep apps often write one whole-night asleep interval with
+    /// awake segments on top; without subtracting awake, time spent awake in
+    /// bed is counted as sleep.
+    static func subtractingIntervals(
+        _ intervals: [DateInterval],
+        subtracting: [DateInterval],
+        clippedTo range: DateInterval) -> [DateInterval]
+    {
+        let base = Self.mergedIntervals(intervals: intervals, clippedTo: range)
+        let cuts = Self.mergedIntervals(intervals: subtracting, clippedTo: range)
+        guard !cuts.isEmpty else { return base }
+        var result: [DateInterval] = []
+        for interval in base {
+            var segments = [interval]
+            for cut in cuts {
+                segments = segments.flatMap { segment -> [DateInterval] in
+                    guard cut.start < segment.end, cut.end > segment.start else {
+                        return [segment]
+                    }
+                    var pieces: [DateInterval] = []
+                    if cut.start > segment.start {
+                        pieces.append(DateInterval(start: segment.start, end: cut.start))
+                    }
+                    if cut.end < segment.end {
+                        pieces.append(DateInterval(start: cut.end, end: segment.end))
+                    }
+                    return pieces
+                }
+            }
+            result.append(contentsOf: segments)
+        }
+        return result
+    }
+
+    static func sleepDurationSeconds(
+        asleep: [DateInterval],
+        awake: [DateInterval],
+        clippedTo range: DateInterval) -> TimeInterval?
+    {
+        let net = Self.subtractingIntervals(asleep, subtracting: awake, clippedTo: range)
+        guard !net.isEmpty else { return nil }
+        return net.reduce(0) { $0 + $1.duration }
     }
 
     private static func roundedMinutes(_ seconds: TimeInterval) -> Int {
@@ -272,9 +372,15 @@ actor HealthSummaryService: HealthSummaryServicing {
             else { return nil }
             return intervals
         }.flatMap(\.self)
+        let awakeIntervals = stages[HKCategoryValueSleepAnalysis.awake.rawValue] ?? []
         // Sleep stages and sources can overlap. Merge intervals so a minute is
-        // never counted twice in the aggregate sent off device.
-        return Self.mergedDuration(intervals: asleepIntervals, clippedTo: range)
+        // never counted twice, and subtract awake segments so time awake in
+        // bed (often written over a whole-night asleep interval by third-party
+        // apps) is not counted as sleep.
+        return Self.sleepDurationSeconds(
+            asleep: asleepIntervals,
+            awake: awakeIntervals,
+            clippedTo: range)
     }
 
     private func sleepStageMinutes(in range: DateInterval) async throws -> [String: Int]? {
@@ -295,9 +401,26 @@ actor HealthSummaryService: HealthSummaryServicing {
     /// or samples.
     private func heartRateZoneMinutes(
         in range: DateInterval,
-        restingHeartRate: Double?) async throws -> [String: Int]?
+        restingHeartRate: Double?) async throws -> (minutes: [String: Int], anchorSource: String)?
     {
-        guard let resting = restingHeartRate else { return nil }
+        // Today's resting heart rate often has no sample yet in the morning.
+        // Fall back to the trailing 7-day average instead of dropping zones
+        // entirely, and say so in the payload via anchorSource.
+        let resting: Double
+        let anchorSource: String
+        if let restingHeartRate {
+            resting = restingHeartRate
+            anchorSource = "period"
+        } else {
+            let fallbackRange = DateInterval(
+                start: range.end.addingTimeInterval(-7 * 24 * 60 * 60),
+                end: range.end)
+            guard let fallback = try await self.restingHeartRate(in: fallbackRange) else {
+                return nil
+            }
+            resting = fallback
+            anchorSource = "recent7Days"
+        }
         let predicate = Self.quantityPredicate(type: HKQuantityType(.heartRate), range: range)
         let descriptor = HKSampleQueryDescriptor(
             predicates: [predicate],
@@ -325,7 +448,7 @@ actor HealthSummaryService: HealthSummaryServicing {
             zones[zone, default: 0] += end.timeIntervalSince(start)
         }
         let minutes = zones.mapValues { Self.roundedMinutes($0) }
-        return minutes.isEmpty ? nil : minutes
+        return minutes.isEmpty ? nil : (minutes, anchorSource)
     }
 
     /// Per-day series (steps, sleep, resting heart rate, HRV) over the period.
