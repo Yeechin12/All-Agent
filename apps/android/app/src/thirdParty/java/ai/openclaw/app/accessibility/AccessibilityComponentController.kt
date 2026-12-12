@@ -1,5 +1,6 @@
 package ai.openclaw.app.accessibility
 
+import ai.openclaw.app.screencontrol.AutoAccessibilityService
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
@@ -11,6 +12,7 @@ internal class AccessibilityComponentController(
   private val components =
     listOf(
       ComponentName(appContext, OpenClawAccessibilityService::class.java),
+      ComponentName(appContext, AutoAccessibilityService::class.java),
       ComponentName(appContext, AccessibilityDevActivity::class.java),
     )
 
