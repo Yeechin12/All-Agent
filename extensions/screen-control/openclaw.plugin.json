@@ -1,6 +1,8 @@
 {
   "id": "screen-control",
-  "categories": ["computer-use"],
+  "categories": [
+    "computer-use"
+  ],
   "name": "Screen Control",
   "description": "Computer-use bridge for Android nodes: screen capture and accessibility-driven touch actions.",
   "enabledByDefault": true,
@@ -11,5 +13,10 @@
     "Take a screenshot of my phone screen and tell me what you see.",
     "Open WeChat on my phone and find the message from Zhang San.",
     "Help me fill in this form on my phone screen step by step."
-  ]
+  ],
+  "contracts": {
+    "tools": [
+      "screen_capture"
+    ]
+  }
 }
