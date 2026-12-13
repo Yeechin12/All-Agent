@@ -58,13 +58,14 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
     private let activationGate = WatchSessionActivationGate()
     private let execApprovalSnapshotAcknowledgmentLock = NSLock()
     private var acceptedExecApprovalSnapshotRequestOrder: [WatchExecApprovalSnapshotRequestToken] = []
-    private let directNodeSetupHandler: @MainActor @Sendable (String, Int64) -> Void
+    /// Returns nil when setup was accepted, or a rejection reason for the ACK.
+    private let directNodeSetupHandler: @MainActor @Sendable (String, Int64) -> String?
     @MainActor private var chatDeliveryTask: Task<Void, Never>?
     @MainActor private var chatDeliveryReplayRequested = false
 
     init(
         store: WatchInboxStore,
-        directNodeSetupHandler: @escaping @MainActor @Sendable (String, Int64) -> Void)
+        directNodeSetupHandler: @escaping @MainActor @Sendable (String, Int64) -> String?)
     {
         self.store = store
         self.directNodeSetupHandler = directNodeSetupHandler
@@ -83,7 +84,12 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
     }
 
     private func beginActivation(_ session: WCSession) {
-        if self.activationGate.beginActivation() {
+        // sessionDidBecomeInactive/sessionDidDeactivate are iOS-only and
+        // never fire on watchOS, so the gate must reconcile its recorded
+        // success against the live activationState here; otherwise a
+        // session that dropped out of `.activated` could never reactivate
+        // and every send failed with "session stayed inactive" forever.
+        if self.activationGate.beginActivationIfNeeded(activationState: session.activationState) {
             session.activate()
         }
     }
@@ -149,7 +155,10 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
                     decision: decision,
                     replyId: attemptID,
                     sentAtMs: Self.nowMs()))
-            return await self.sendPayload(payload, session: session)
+            return await self.sendPayload(
+                payload,
+                session: session,
+                explicitRejectionIsFinal: true)
         }
     }
 
@@ -250,6 +259,7 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
         _ payload: [String: Any],
         session: WCSession,
         allowQueuedDelivery: Bool = true,
+        explicitRejectionIsFinal: Bool = false,
         isolation: isolated (any Actor)? = #isolation) async -> WatchReplySendResult
     {
         var requiresCanonicalReadback = false
@@ -259,6 +269,17 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
                 return WatchReplySendResult(
                     delivery: .delivered,
                     errorMessage: nil,
+                    requiresCanonicalReadback: false)
+            } catch let rejection as WatchMessageAcknowledgmentError where explicitRejectionIsFinal {
+                // The iPhone answered and refused custody (for an approval
+                // decision: unscoped, or its pending queue is full). That is
+                // a definitive not-sent, not an uncertain delivery: queueing
+                // a transfer copy would freeze the approval buttons behind a
+                // decision the phone already turned away, so report notSent
+                // and let the user retry.
+                return WatchReplySendResult(
+                    delivery: .notSent,
+                    errorMessage: rejection.localizedDescription,
                     requiresCanonicalReadback: false)
             } catch {
                 // The immediate send may have reached the iPhone before its reply path
@@ -622,7 +643,26 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
         }
     }
 
-    func sessionReachabilityDidChange(_: WCSession) {
+    func sessionDidBecomeInactive(_: WCSession) {
+        self.activationGate.markInactive()
+    }
+
+    func sessionDidDeactivate(_ session: WCSession) {
+        self.activationGate.reset()
+        self.beginActivation(session)
+    }
+
+    func sessionReachabilityDidChange(_ session: WCSession) {
+        // On watchOS this (plus the live activationState check in
+        // beginActivation) is the recovery path: the inactive/deactivate
+        // callbacks below are iOS-only and never fire here. Reachability
+        // returning while not activated must reactivate, not just replay.
+        if WatchSessionActivationGate.shouldReactivate(
+            activationState: session.activationState,
+            isReachable: session.isReachable)
+        {
+            self.beginActivation(session)
+        }
         Task { @MainActor in self.replayChatDelivery() }
     }
 
@@ -652,9 +692,14 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
     {
         guard let error else { return }
         let type = userInfoTransfer.userInfo["type"] as? String ?? "unknown"
+        let businessID = (userInfoTransfer.userInfo["id"] as? String)
+            ?? (userInfoTransfer.userInfo["replyId"] as? String)
+            ?? (userInfoTransfer.userInfo["approvalId"] as? String)
+            ?? (userInfoTransfer.userInfo["commandId"] as? String)
+            ?? "none"
         Logger(subsystem: "ai.openclaw.watch", category: "messaging")
             .error(
-                "transferUserInfo failed type=\(type, privacy: .public): "
+                "transferUserInfo failed type=\(type, privacy: .public) id=\(businessID, privacy: .public): "
                     + "\(error.localizedDescription, privacy: .public)")
     }
 
@@ -712,7 +757,36 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
            let sentAtMs = (payload["sentAtMs"] as? NSNumber)?.int64Value
         {
             Task { @MainActor in
-                self.directNodeSetupHandler(setupCode, sentAtMs)
+                if let rejection = self.directNodeSetupHandler(setupCode, sentAtMs) {
+                    acknowledgment?.reject(reason: rejection)
+                } else {
+                    acknowledgment?.accept()
+                }
+            }
+            return
+        }
+        if (payload["type"] as? String) == WatchPayloadType.execApprovalPrompt.rawValue,
+           payload["resolutionResetOnly"] as? Bool == true
+        {
+            // Reset-only prompt: the iPhone rejected (or expired) a queued
+            // decision without holding the prompt, so there is no approval
+            // card to upsert. Unfreeze the exact attempt directly, bypassing
+            // gateway deferral; the attempt ID scopes it to the right record
+            // even when that record belongs to a non-active gateway.
+            let approval = payload["approval"].flatMap(Self.normalizeObject)
+            guard let approvalId = WatchApprovalID.exact(approval?["id"] as? String),
+                  let attemptID = (payload["resetResolutionAttemptId"] as? String)
+                  .flatMap({ $0.isEmpty ? nil : $0 })
+            else {
+                acknowledgment?.reject(reason: "unsupported_payload")
+                return
+            }
+            let gatewayStableID = WatchGatewayID.exact(approval?["gatewayStableID"] as? String)
+            Task { @MainActor in
+                self.store.resetExecApprovalResolution(
+                    approvalId: approvalId,
+                    gatewayStableID: gatewayStableID,
+                    attemptID: attemptID)
                 acknowledgment?.accept()
             }
             return
@@ -752,7 +826,20 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
         Task { @MainActor in
             switch message {
             case let .notification(incoming):
-                self.store.consume(message: incoming, transport: transport)
+                // Cross-gateway/deferred notifications must not ACK as
+                // delivered. The deferred_other_gateway rejection tells the
+                // phone this Watch took deferred custody, so it reports
+                // queued without sending a second copy; stale_or_expired
+                // tells it the notification will never show.
+                switch self.store.consume(message: incoming, transport: transport) {
+                case .displayed, .duplicate:
+                    acknowledgment?.accept()
+                case .deferredOtherGateway:
+                    acknowledgment?.reject(reason: "deferred_other_gateway")
+                case .dropped:
+                    acknowledgment?.reject(reason: "stale_or_expired")
+                }
+                return
             case let .approvalPrompt(prompt):
                 self.store.consume(execApprovalPrompt: prompt, transport: transport)
             case let .approvalResolved(resolved):

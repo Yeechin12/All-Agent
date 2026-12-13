@@ -250,13 +250,17 @@ reported as an optional skip. Limited Contacts access worked in validation.
 Apple Health Summaries is off by default. Under `Settings` → `This iPhone`, turn
 on `Health summaries`. Read `Share Apple Health summaries with the Gateway?`
 and tap `Allow` to open Apple's Health permission sheet. Choose which data to
-share there. OpenClaw requests read-only access to steps, sleep, resting
-heart rate, and workouts from the Apple Health app. It performs aggregation on
-device and shares only a user-requested `today` summary through the user's
-Gateway and configured AI provider; individual samples, sources, metadata,
-clinical records, background ingestion, and writes are not supported. The
-Gateway separately requires `health.summary` in
-`gateway.nodes.allowCommands`.
+share there. OpenClaw requests read-only access to seven Health data types
+from the Apple Health app: steps, sleep analysis, resting heart rate,
+workouts, heart-rate variability (SDNN), blood oxygen, and heart rate (used
+only to compute heart-rate zone minutes). It performs aggregation on device
+and shares only an aggregate summary (`today`, last 7 days, or last 30 days)
+through the user's Gateway and configured AI provider when the user's agent
+requests one, which can include scheduled agent requests while the feature
+stays enabled; individual samples, sources, metadata, clinical records,
+background ingestion, and writes are not supported. Turning the switch off
+stops sharing immediately, including for scheduled requests. The Gateway
+separately requires `health.summary` in `gateway.nodes.commands.allow`.
 
 The app does not infer read authorization from an empty result because HealthKit
 intentionally makes denied data indistinguishable from unavailable data. This

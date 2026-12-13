@@ -1,5 +1,6 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">OpenClaw Node</string>
+    <string name="accessibility_screen_control_description">التحكم في شاشة All-Agent: يتيح للمساعد عرض محتوى شاشتك وقراءته وتنفيذ النقر والتمرير وإدخال النص نيابةً عنك. فعّله فقط إذا كنت تثق بالمساعد في هاتفك.</string>
     <string name="trust_this_gateway">هل تثق بهذه البوابة؟</string>
     <string name="trust_and_continue">الثقة والمتابعة</string>
     <string name="cancel">إلغاء</string>

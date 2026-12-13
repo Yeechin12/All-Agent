@@ -6659,7 +6659,6 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
         NodeAppModel._test_resetPersistedWatchExecApprovalBridgeState()
         defer { NodeAppModel._test_resetPersistedWatchExecApprovalBridgeState() }
         let (watchService, appModel) = makeWatchModel()
-        _ = watchService
         let event = WatchExecApprovalResolveEvent(
             replyId: "admission-reply",
             approvalId: "admission-approval",
@@ -6690,6 +6689,83 @@ private final class TimingOutDeviceStatusService: DeviceStatusServicing {
                 sentAtMs: WatchMessagingPayloadCodec.nowMs(),
                 transport: "sendMessage"))
         }
+        // The rejection must also push an attempt-scoped reset: a queued
+        // copy has no reply channel, and a snapshot merge alone preserves
+        // the Watch's resolving state, freezing its buttons.
+        #expect(await waitForMainActorWork {
+            watchService.sentExecApprovalPrompts.contains {
+                $0.resetResolutionAttemptId == "legacy-reply"
+                    && $0.approval.id == "unknown-approval"
+                    && $0.approval.allowedDecisions.isEmpty
+            }
+        })
+    }
+
+    @Test @MainActor func `pending watch resolution partition expires only stale decisions`() {
+        let nowMs: Int64 = 10 * 24 * 60 * 60 * 1000
+        func event(_ replyId: String, sentAtMs: Int64?) -> WatchExecApprovalResolveEvent {
+            WatchExecApprovalResolveEvent(
+                replyId: replyId,
+                approvalId: "approval-\(replyId)",
+                gatewayStableID: "other-gateway",
+                decision: .deny,
+                sentAtMs: sentAtMs,
+                transport: "transferUserInfo")
+        }
+        let ttl = NodeAppModel.pendingWatchExecApprovalResolutionTTLMs
+        let partition = NodeAppModel.partitionPendingWatchExecApprovalResolutions(
+            [
+                event("fresh", sentAtMs: nowMs - 1000),
+                event("boundary", sentAtMs: nowMs - ttl),
+                event("stale", sentAtMs: nowMs - ttl - 1),
+                event("undated", sentAtMs: nil),
+                event("future", sentAtMs: nowMs + 60_000),
+            ],
+            nowMs: nowMs)
+        #expect(partition.retained.map(\.replyId) == ["fresh", "boundary", "undated", "future"])
+        #expect(partition.expired.map(\.replyId) == ["stale"])
+    }
+
+    @Test @MainActor func `expired queued watch decisions free admission capacity`() async throws {
+        NodeAppModel._test_resetPersistedWatchExecApprovalBridgeState()
+        defer { NodeAppModel._test_resetPersistedWatchExecApprovalBridgeState() }
+        // Seed a full queue of decisions older than the TTL, as accumulated
+        // while their gateway was never current again.
+        let staleSentAtMs = WatchMessagingPayloadCodec.nowMs()
+            - NodeAppModel.pendingWatchExecApprovalResolutionTTLMs - 1000
+        let staleResolutions = (0..<NodeAppModel.maxPendingWatchExecApprovalResolutions).map { index in
+            """
+            {"replyId":"stale-\(index)","approvalId":"stale-approval-\(index)",\
+            "gatewayStableID":"other-gateway","decision":"deny",\
+            "sentAtMs":\(staleSentAtMs),"transport":"transferUserInfo"}
+            """
+        }.joined(separator: ",")
+        NodeAppModel._test_setPersistedWatchExecApprovalBridgeStateJSON(
+            "{\"approvals\":[],\"pendingResolutions\":[\(staleResolutions)]}")
+        let (watchService, appModel) = makeWatchModel()
+
+        // The fresh decision is admitted instead of refused by the full
+        // queue, and every expired attempt is reset on the Watch.
+        try await appModel.admitWatchExecApprovalResolve(WatchExecApprovalResolveEvent(
+            replyId: "fresh-reply",
+            approvalId: "fresh-approval",
+            gatewayStableID: "other-gateway",
+            decision: .allowOnce,
+            sentAtMs: WatchMessagingPayloadCodec.nowMs(),
+            transport: "sendMessage"))
+        let bridgeData = try #require(
+            UserDefaults.standard.data(forKey: "watch.execApproval.bridge.state.v1"))
+        struct BridgeState: Decodable {
+            struct Resolution: Decodable { let replyId: String }
+            let pendingResolutions: [Resolution]
+        }
+        let bridge = try JSONDecoder().decode(BridgeState.self, from: bridgeData)
+        #expect(bridge.pendingResolutions.map(\.replyId) == ["fresh-reply"])
+        #expect(await waitForMainActorWork {
+            watchService.sentExecApprovalPrompts.filter {
+                $0.resetResolutionAttemptId?.hasPrefix("stale-") == true
+            }.count == NodeAppModel.maxPendingWatchExecApprovalResolutions
+        })
     }
 
     @Test(arguments: [OpenClawWatchAppCommand.openChat, .startTalk]) @MainActor

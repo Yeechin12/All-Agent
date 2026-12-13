@@ -448,12 +448,18 @@ internal data class PendingNotificationNodeEvent(
 private data class QueuedNotificationNodeEvent(
   val generation: Long,
   val event: PendingNotificationNodeEvent,
+  // Instant this event ages from for TTL: post time normally, the
+  // quiet-hours end when deferred, removal time for removed events.
+  // Refreshed when a quiet-hours policy change releases the event.
+  var ageBaseMs: Long,
+  var wasDeferred: Boolean,
 )
 
 internal class NotificationNodeEventOutbox(
   private val capacity: Int = MAX_PENDING_NOTIFICATION_EVENTS,
   private val isAuthorized: (PendingNotificationNodeEvent) -> Boolean = { true },
   private val isDeferred: (PendingNotificationNodeEvent) -> Boolean = { false },
+  private val deferralEndMs: (PendingNotificationNodeEvent) -> Long? = { null },
   private val maxAgeMs: Long = NOTIFICATION_EVENT_MAX_AGE_MS,
   private val isConnected: () -> Boolean = { true },
   private val deliveryIntervalMs: () -> Long = { 0L },
@@ -481,10 +487,74 @@ internal class NotificationNodeEventOutbox(
       if (key != null) {
         pending.removeAll { notificationEventKey(it.event) == key }
       }
-      if (pending.size == capacity) pending.removeFirst()
-      pending.addLast(QueuedNotificationNodeEvent(generation = generation.get(), event = event))
+      val deferred = isDeferred(event)
+      if (deferred && !admitDeferredLocked(event)) {
+        // Deferred flood caps reached: drop the incoming deferred event.
+        // Queued events from other apps (and non-deferred events) keep
+        // their slots; the drop is of the newest deferred arrival.
+        return@synchronized
+      }
+      if (pending.size == capacity) {
+        if (deferred) {
+          // A deferred arrival never evicts a queued normal event.
+          return@synchronized
+        }
+        // Normal arrivals evict the oldest deferred event first, so a
+        // quiet-hours backlog cannot starve live messages.
+        val oldestDeferred = pending.firstOrNull { it.wasDeferred }
+        if (oldestDeferred != null) {
+          pending.remove(oldestDeferred)
+        } else {
+          pending.removeFirst()
+        }
+      }
+      pending.addLast(
+        QueuedNotificationNodeEvent(
+          generation = generation.get(),
+          event = event,
+          ageBaseMs = initialAgeBaseMs(event, deferred),
+          wasDeferred = deferred,
+        ),
+      )
     }
     wakeDelivery.trySend(Unit)
+  }
+
+  /**
+   * Quiet-hours admission caps: at most a share of the outbox may be
+   * deferred backlog, and no single package may fill that share. When a
+   * package is at its cap, its own oldest deferred event makes room for
+   * its newest; other packages are untouched. Returns false when the
+   * incoming deferred event must be dropped.
+   */
+  private fun admitDeferredLocked(event: PendingNotificationNodeEvent): Boolean {
+    val deferredCap = (capacity / 2).coerceAtLeast(1)
+    val perPackageCap = (capacity / 8).coerceAtLeast(1)
+    val packageName = notificationEventPackageName(event)
+    if (packageName != null) {
+      val samePackage = pending.filter { notificationEventPackageName(it.event) == packageName }
+      if (samePackage.size >= perPackageCap) {
+        // Same package replaces its own oldest; total stays bounded.
+        pending.remove(samePackage.first())
+        return true
+      }
+    }
+    return pending.size < deferredCap
+  }
+
+  private fun initialAgeBaseMs(
+    event: PendingNotificationNodeEvent,
+    deferred: Boolean,
+  ): Long {
+    val now = nowEpochMs()
+    val postTimeMs = notificationEventPostTimeMs(event) ?: now
+    // Removed events age from the removal, not the original post: a
+    // notification posted hours ago and removed now is fresh news.
+    var ageBaseMs = if (notificationEventIsRemoved(event)) maxOf(postTimeMs, now) else postTimeMs
+    if (deferred) {
+      ageBaseMs = maxOf(ageBaseMs, deferralEndMs(event) ?: ageBaseMs)
+    }
+    return ageBaseMs
   }
 
   fun clear() {
@@ -504,6 +574,33 @@ internal class NotificationNodeEventOutbox(
     return result
   }
 
+  /**
+   * Applies a quiet-hours change without clearing the queue: queued
+   * events are re-evaluated under the new policy immediately. Events the
+   * new policy releases age from now (they were legitimately deferred,
+   * not stale); events still deferred age from the new window end.
+   */
+  fun <T> updateQuietHours(update: () -> T): T {
+    val result =
+      synchronized(stateLock) {
+        val applied = update()
+        val now = nowEpochMs()
+        for (queued in pending) {
+          if (isDeferred(queued.event)) {
+            queued.wasDeferred = true
+            queued.ageBaseMs =
+              maxOf(queued.ageBaseMs, deferralEndMs(queued.event) ?: queued.ageBaseMs)
+          } else if (queued.wasDeferred) {
+            queued.wasDeferred = false
+            queued.ageBaseMs = maxOf(queued.ageBaseMs, now)
+          }
+        }
+        applied
+      }
+    wakeDelivery.trySend(Unit)
+    return result
+  }
+
   fun onConnected() {
     wakeDelivery.trySend(Unit)
   }
@@ -513,20 +610,27 @@ internal class NotificationNodeEventOutbox(
       wakeDelivery.receive()
       while (true) {
         val queued = synchronized(stateLock) { pending.firstOrNull() } ?: break
-        if (queued.generation != generation.get() || !isAuthorized(queued.event) || isExpired(queued.event)) {
+        if (queued.generation != generation.get() || !isAuthorized(queued.event)) {
+          synchronized(stateLock) {
+            if (pending.firstOrNull() === queued) pending.removeFirst()
+          }
+          continue
+        }
+        if (isDeferred(queued.event)) {
+          // Quiet hours: hold instead of dropping. TTL does not run while
+          // deferred (all-day quiet would otherwise expire its backlog);
+          // ageing starts at the window end or the releasing policy
+          // change. Short slices keep policy changes responsive.
+          sleep(1_000L)
+          continue
+        }
+        if (isExpired(queued)) {
           synchronized(stateLock) {
             if (pending.firstOrNull() === queued) pending.removeFirst()
           }
           continue
         }
         if (!isConnected()) break
-        if (isDeferred(queued.event)) {
-          // Quiet hours: hold instead of dropping. The TTL check above
-          // still discards events that age out while deferred. Short
-          // slices keep policy changes responsive.
-          sleep(30_000L)
-          continue
-        }
         if (!awaitDeliverySlot(queued)) continue
         val admitted =
           synchronized(stateLock) {
@@ -579,9 +683,11 @@ internal class NotificationNodeEventOutbox(
     return false
   }
 
-  private fun isExpired(event: PendingNotificationNodeEvent): Boolean {
-    val postTimeMs = notificationEventPostTimeMs(event) ?: return false
-    return nowEpochMs() - postTimeMs > maxAgeMs
+  private fun isExpired(queued: QueuedNotificationNodeEvent): Boolean {
+    // Age from the stored base, extended by a later deferral end if the
+    // quiet window grew after enqueue.
+    val ageBaseMs = maxOf(queued.ageBaseMs, deferralEndMs(queued.event) ?: queued.ageBaseMs)
+    return nowEpochMs() - ageBaseMs > maxAgeMs
   }
 
   private fun clearLocked() {
@@ -598,12 +704,20 @@ internal const val NOTIFICATION_EVENT_MAX_AGE_MS = 15L * 60L * 1000L
 
 private val notificationEventKeyRegex = Regex("\"key\"\s*:\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
 private val notificationEventPostTimeRegex = Regex("\"postTimeMs\"\s*:\s*(\d+)")
+private val notificationEventPackageRegex = Regex("\"packageName\"\s*:\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+private val notificationEventChangeRegex = Regex("\"change\"\s*:\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
 
 internal fun notificationEventKey(event: PendingNotificationNodeEvent): String? =
   event.payloadJson?.let { notificationEventKeyRegex.find(it)?.groupValues?.get(1) }?.takeIf { it.isNotEmpty() }
 
 internal fun notificationEventPostTimeMs(event: PendingNotificationNodeEvent): Long? =
   event.payloadJson?.let { notificationEventPostTimeRegex.find(it)?.groupValues?.get(1)?.toLongOrNull() }
+
+internal fun notificationEventPackageName(event: PendingNotificationNodeEvent): String? =
+  event.payloadJson?.let { notificationEventPackageRegex.find(it)?.groupValues?.get(1) }?.takeIf { it.isNotEmpty() }
+
+internal fun notificationEventIsRemoved(event: PendingNotificationNodeEvent): Boolean =
+  event.payloadJson?.let { notificationEventChangeRegex.find(it)?.groupValues?.get(1) } == "removed"
 
 /** Distinguishes a stalled TLS probe from a WebSocket connect timeout; only the former can offer manual pin entry. */
 internal const val GATEWAY_TLS_HANDSHAKE_TIMEOUT_REASON = "tls-handshake-timeout"
@@ -1056,7 +1170,7 @@ class NodeRuntime internal constructor(
   private val motionHandler = MotionHandler(appContext = appContext)
 
   private val mobileUiHandler = MobileUiHandler()
-  private val screenControlHandler = ScreenControlHandler(appContext = appContext)
+  private val screenControlHandler = ScreenControlHandler()
   private var lastAccessibilitySurface =
     Triple(
       mobileUiHandler.isConnected.value,
@@ -1137,7 +1251,9 @@ class NodeRuntime internal constructor(
           screenControlHandler.isReady()
       },
       notificationsAvailable = {
-        prefs.notificationForwardingEnabled.value &&
+        // Policy.enabled is fail-closed (corrupt package list disables
+        // forwarding), so the advertised surface matches what handlers allow.
+        prefs.getNotificationForwardingPolicy(appPackageName = appContext.packageName).enabled &&
           DeviceNotificationListenerService.isAccessEnabled(appContext)
       },
       voiceWakeAvailable = ::isVoiceWakeCapabilityEnabled,
@@ -1972,6 +2088,7 @@ class NodeRuntime internal constructor(
     NotificationNodeEventOutbox(
       isAuthorized = ::isNotificationEventStillAuthorized,
       isDeferred = ::isNotificationEventDeferred,
+      deferralEndMs = ::notificationEventDeferralEndMs,
       isConnected = nodeSession::isReady,
       deliveryIntervalMs = ::notificationDeliveryIntervalMs,
       invalidateConnection = nodeSession::reconnect,
@@ -2008,6 +2125,18 @@ class NodeRuntime internal constructor(
     return policy.enabled &&
       policy.sessionKey == eventSessionKey &&
       policy.allowsPackage(packageName)
+  }
+
+  /** Quiet-hours end for an event posted inside the window; TTL ages from there. */
+  private fun notificationEventDeferralEndMs(event: PendingNotificationNodeEvent): Long? {
+    if (event.event != "notifications.changed") return null
+    val postTimeMs = notificationEventPostTimeMs(event) ?: return null
+    val policy = prefs.getNotificationForwardingPolicy(appPackageName = appContext.packageName)
+    if (!policy.enabled) return null
+    // Posted inside the window: end of that window. Removed during quiet
+    // hours but posted before it: end of the current window.
+    return policy.quietHoursEndEpochMs(postTimeMs)
+      ?: policy.quietHoursEndEpochMs(System.currentTimeMillis())
   }
 
   /** Quiet hours defer delivery (subject to outbox TTL) instead of dropping. */
@@ -3683,7 +3812,7 @@ class NodeRuntime internal constructor(
   ): Boolean {
     if (!enabled) {
       if (!prefs.notificationForwardingQuietHoursEnabled.value) return true
-      return notificationOutbox.updatePolicy {
+      return notificationOutbox.updateQuietHours {
         prefs.setNotificationForwardingQuietHours(enabled = false, start = start, end = end)
       }
     }
@@ -3694,7 +3823,7 @@ class NodeRuntime internal constructor(
         prefs.notificationForwardingQuietStart.value == normalizedStart &&
         prefs.notificationForwardingQuietEnd.value == normalizedEnd
     if (unchanged) return true
-    return notificationOutbox.updatePolicy {
+    return notificationOutbox.updateQuietHours {
       prefs.setNotificationForwardingQuietHours(
         enabled = true,
         start = normalizedStart,

@@ -1331,6 +1331,129 @@ extension WatchInboxStoreOperationTests {
         }
     }
 
+    @Test func `rejected queued decision reset unfreezes after snapshot merge`() throws {
+        try Self.withStore { store, _ in
+            let approval = Self.approval(id: "rejected-approval")
+            store.consume(execApprovalPrompt: .init(approval: approval, sentAtMs: 100), transport: "test")
+            let attempt = try #require(Self.beginAllow(approval, store: store))
+            Self.completeAllow(approval, attemptID: attempt, .queued, store: store)
+
+            // The phone refused custody and synced a snapshot: the merge
+            // preserves resolving state, so this alone stays frozen.
+            #expect(store.consume(
+                execApprovalSnapshot: WatchExecApprovalSnapshotMessage(
+                    approvals: [approval],
+                    gatewayStableID: approval.gatewayStableID,
+                    sentAtMs: 200,
+                    snapshotId: "after-rejection"),
+                transport: "test"))
+            var record = try #require(store.execApprovals.first)
+            #expect(record.isResolving)
+            #expect(record.pendingDecision == .allowOnce)
+            #expect(Self.beginAllow(approval, store: store) == nil)
+
+            // A reset for another attempt or gateway must not unlock it.
+            #expect(!store.resetExecApprovalResolution(
+                approvalId: approval.id,
+                gatewayStableID: approval.gatewayStableID,
+                attemptID: "someone-else"))
+            #expect(!store.resetExecApprovalResolution(
+                approvalId: approval.id,
+                gatewayStableID: "other-gateway",
+                attemptID: attempt))
+            #expect(try #require(store.execApprovals.first).isResolving)
+
+            // The exact attempt reset unfreezes for a manual retry.
+            #expect(store.resetExecApprovalResolution(
+                approvalId: approval.id,
+                gatewayStableID: approval.gatewayStableID,
+                attemptID: attempt))
+            record = try #require(store.execApprovals.first)
+            #expect(!record.isResolving)
+            #expect(record.pendingDecision == nil)
+            #expect(record.activeResolutionAttemptID == nil)
+            #expect(record.status?.code == .retry)
+            #expect(Self.beginAllow(approval, store: store) != nil)
+        }
+    }
+
+    @Test func `reset only payload unfreezes without creating an approval`() async throws {
+        try await Self.withJournalStore { store, _, _ in
+            let approval = Self.approval(id: "reset-only-approval")
+            store.consume(execApprovalPrompt: .init(approval: approval, sentAtMs: 100), transport: "test")
+            let attempt = try #require(Self.beginAllow(approval, store: store))
+            Self.completeAllow(approval, attemptID: attempt, .queued, store: store)
+            let receiver = WatchConnectivityReceiver(store: store, directNodeSetupHandler: { _, _ in })
+
+            let reply = await Self.reply(to: [
+                "type": WatchPayloadType.execApprovalPrompt.rawValue,
+                "approval": [
+                    "id": approval.id,
+                    "gatewayStableID": "watch-test-gateway",
+                    "commandText": "",
+                    "allowedDecisions": [String](),
+                ],
+                "sentAtMs": NSNumber(value: 200),
+                "resetResolutionAttemptId": attempt,
+                "resolutionResetOnly": true,
+            ], receiver: receiver)
+            #expect(reply.ok)
+            let record = try #require(store.execApprovals.first)
+            #expect(!record.isResolving)
+            #expect(record.pendingDecision == nil)
+            #expect(Self.beginAllow(approval, store: store) != nil)
+
+            // A reset for an unknown approval is accepted as a no-op and
+            // must not fabricate a card from the stub item.
+            let unknown = await Self.reply(to: [
+                "type": WatchPayloadType.execApprovalPrompt.rawValue,
+                "approval": [
+                    "id": "unknown-approval",
+                    "gatewayStableID": "watch-test-gateway",
+                    "commandText": "",
+                    "allowedDecisions": [String](),
+                ],
+                "resetResolutionAttemptId": "unknown-attempt",
+                "resolutionResetOnly": true,
+            ], receiver: receiver)
+            #expect(unknown.ok)
+            #expect(store.execApprovals.map(\.approvalID) == [approval.id])
+        }
+    }
+
+    @Test func `deferred payload copies do not occupy extra deferred slots`() throws {
+        try Self.withStore { store, _ in
+            store.consume(appSnapshot: Self.snapshot(id: "owner", sentAtMs: 1))
+            // Fill the deferred queue with 32 distinct snapshots for the
+            // other gateway, then redeliver the last one 32 times (the
+            // queued-copy twin of a rejected interactive send).
+            for index in 0..<32 {
+                #expect(!store.consume(
+                    execApprovalSnapshot: WatchExecApprovalSnapshotMessage(
+                        approvals: [],
+                        gatewayStableID: "next-gateway",
+                        sentAtMs: Int64(100 + index),
+                        snapshotId: "deferred-\(index)"),
+                    transport: "sendMessage"))
+            }
+            for _ in 0..<32 {
+                #expect(!store.consume(
+                    execApprovalSnapshot: WatchExecApprovalSnapshotMessage(
+                        approvals: [],
+                        gatewayStableID: "next-gateway",
+                        sentAtMs: 131,
+                        snapshotId: "deferred-31"),
+                    transport: "transferUserInfo"))
+            }
+            store.consume(appSnapshot: Self.snapshot(
+                id: "next-owner",
+                gatewayStableID: "next-gateway",
+                sentAtMs: 1000))
+            // All 32 distinct snapshots survived: duplicates took no slots.
+            #expect(store.replayDeferredGatewayPayloads().count == 32)
+        }
+    }
+
     @Test(arguments: [WatchReplyDeliveryState.delivered, .queued])
     func `watch distinguishes unsent approval from uncertain delivery`(uncertain: WatchReplyDeliveryState) throws {
         try Self.withStore { store, _ in

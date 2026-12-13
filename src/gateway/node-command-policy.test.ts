@@ -726,6 +726,34 @@ describe("gateway/node-command-policy", () => {
     expect(resolveNodeCommandAllowlist(denied, node).has("health.summary")).toBe(false);
   });
 
+  it("requires explicit gateway opt-in for Android screen control", () => {
+    const commands = [
+      "mobile.screen.capture",
+      "mobile.ui.tap",
+      "mobile.ui.clickText",
+      "mobile.ui.back",
+    ];
+    const node = { platform: "android", deviceFamily: "Android", commands };
+    for (const command of commands) {
+      expect(resolveNodeCommandAllowlist({} as OpenClawConfig, node).has(command)).toBe(false);
+      expect(resolveNodePairingCommandAllowlist({} as OpenClawConfig, node).has(command)).toBe(
+        false,
+      );
+    }
+    const enabled = {
+      gateway: { nodes: { commands: { allow: commands } } },
+    } as OpenClawConfig;
+    for (const command of commands) {
+      expect(resolveNodeCommandAllowlist(enabled, node).has(command)).toBe(true);
+    }
+    const denied = {
+      gateway: {
+        nodes: { commands: { allow: commands, deny: ["mobile.ui.tap"] } },
+      },
+    } as OpenClawConfig;
+    expect(resolveNodeCommandAllowlist(denied, node).has("mobile.ui.tap")).toBe(false);
+  });
+
   it("reads foreground restriction metadata from plugin node policies", () => {
     expect(isForegroundRestrictedPluginNodeCommand("canvas.snapshot")).toBe(false);
 

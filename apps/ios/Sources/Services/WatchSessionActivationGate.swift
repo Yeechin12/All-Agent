@@ -30,6 +30,17 @@ final class WatchMessageAcknowledgment: @unchecked Sendable {
 enum WatchMessageAcknowledgmentError: LocalizedError {
     case rejected(String)
 
+    /// The explicit rejection reason the counterpart sent back, verbatim.
+    /// Callers branch on well-known reasons (for example a notification the
+    /// Watch deferred for another gateway) instead of treating every
+    /// rejection as a transport failure worth queueing a retry copy for.
+    var rejectionReason: String {
+        switch self {
+        case let .rejected(reason):
+            reason
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case let .rejected(reason):
@@ -127,8 +138,41 @@ final class WatchSessionActivationGate: @unchecked Sendable {
         self.timeoutNanoseconds = timeoutNanoseconds
     }
 
+    /// Reachability returning while the session is not activated is the
+    /// watchOS-visible recovery signal: `sessionDidBecomeInactive` and
+    /// `sessionDidDeactivate` are iOS-only callbacks that never fire on the
+    /// Watch, so recovery there must key off reachability and the live
+    /// `activationState` instead.
+    static func shouldReactivate(
+        activationState: WCSessionActivationState,
+        isReachable: Bool) -> Bool
+    {
+        isReachable && activationState != .activated
+    }
+
     @discardableResult
     func beginActivation() -> Bool {
+        self.beginActivation(reconciling: nil)
+    }
+
+    /// Starts activation unless one is already in flight or the session is
+    /// already activated, reconciling the gate against the session's live
+    /// state first. A completed success is stale when the session has since
+    /// left `.activated` without a delegate callback the gate could observe
+    /// (the watchOS case above); trusting it would make every later send
+    /// wait on a success that no longer exists and fail forever. Returns
+    /// true when the caller must call `session.activate()`.
+    @discardableResult
+    func beginActivationIfNeeded(activationState: WCSessionActivationState) -> Bool {
+        if activationState == .activated {
+            self.complete(activated: true, errorDescription: nil)
+            return false
+        }
+        return self.beginActivation(reconciling: activationState)
+    }
+
+    @discardableResult
+    private func beginActivation(reconciling activationState: WCSessionActivationState?) -> Bool {
         let generationToStart: UInt64? = self.lock.withLock {
             switch self.state {
             case .idle:
@@ -137,7 +181,11 @@ final class WatchSessionActivationGate: @unchecked Sendable {
                 return nil
             case let .completed(result):
                 if case .success = result {
-                    return nil
+                    // Only a live non-activated state proves the recorded
+                    // success stale; without one, keep trusting it.
+                    guard let activationState, activationState != .activated else {
+                        return nil
+                    }
                 }
             }
 
@@ -187,6 +235,17 @@ final class WatchSessionActivationGate: @unchecked Sendable {
             result = .failure(.failed(failureReason))
         }
         self.finish(result, generation: nil)
+    }
+
+    /// The session went inactive after a successful activation (paired Watch
+    /// switched). Drop the stale success so the next send reactivates
+    /// instead of failing forever against a dead session.
+    func markInactive() {
+        self.lock.withLock {
+            if case let .completed(result) = self.state, case .success = result {
+                self.state = .idle
+            }
+        }
     }
 
     func reset() {

@@ -595,6 +595,8 @@ struct OpenClawApp: App {
     @State private var appModel: NodeAppModel
     @State private var gatewayController: GatewayConnectionController
     @State private var voiceLiveActivityCoordinator: VoiceLiveActivityCoordinator
+    @State private var healthConsent = IOSDeviceSettingsConsentPresenter()
+    @State private var healthScopeMigrationTask: Task<Void, Never>?
     @UIApplicationDelegateAdaptor(OpenClawAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
@@ -681,6 +683,7 @@ struct OpenClawApp: App {
                     self.appDelegate.scenePhaseChanged(self.scenePhase)
                     self.applyWindowTint()
                     self.gatewayController.setScenePhase(self.scenePhase)
+                    self.attemptHealthScopeMigration()
                     #if DEBUG
                     if Self.liveActivityVoicePreviewEnabled {
                         LiveActivityManager.shared.startVoicePreview()
@@ -710,6 +713,9 @@ struct OpenClawApp: App {
                     self.gatewayController.setScenePhase(newValue)
                     self.appDelegate.scenePhaseChanged(newValue)
                     self.applyWindowTint()
+                    if newValue == .active {
+                        self.attemptHealthScopeMigration()
+                    }
                 }
         }
     }
@@ -785,6 +791,32 @@ struct OpenClawApp: App {
         #else
         false
         #endif
+    }
+
+    /// App-level health scope migration trigger, so users who never open the
+    /// dashboard or device settings still get re-asked for newly added read
+    /// types. Only in the foreground, only while the health switch is on
+    /// under an older scope, and only when the consent disclosure can
+    /// actually be presented; otherwise it defers to the next foregrounding
+    /// (the bridge and local settings screen have their own triggers, and
+    /// `migrateScopeIfNeeded` itself refuses concurrent runs).
+    @MainActor
+    private func attemptHealthScopeMigration() {
+        guard self.healthScopeMigrationTask == nil,
+              UIApplication.shared.applicationState == .active,
+              !self.appModel.isAppleReviewDemoModeEnabled,
+              !self.appModel.isScreenshotFixtureModeEnabled,
+              HealthAuthorization.needsScopeMigration,
+              let anchor = Self.connectedWindows().first?.rootViewController?.view,
+              self.healthConsent.canConfirm(from: anchor)
+        else { return }
+        let consent = self.healthConsent
+        self.healthScopeMigrationTask = Task { @MainActor in
+            await HealthAuthorization.migrateScopeIfNeeded {
+                await consent.confirm(.healthSummary, source: .thisDevice, from: anchor)
+            }
+            self.healthScopeMigrationTask = nil
+        }
     }
 
     @MainActor

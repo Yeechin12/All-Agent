@@ -56,6 +56,38 @@ Dangerous or privacy-heavy commands require a one-time persistent opt-in with `g
 
 Plugin-owned node commands can add a Gateway node-invoke policy. That policy runs after the allowlist check and before forwarding to the node, so raw `node.invoke`, CLI helpers, and dedicated agent tools share the same plugin permission boundary. Dangerous plugin node commands still require explicit `gateway.nodes.commands.allow` opt-in.
 
+### Screen control (Android, this fork)
+
+The bundled `screen-control` plugin owns eight Android node commands:
+`mobile.screen.capture` plus the actions `mobile.ui.tap`,
+`mobile.ui.longPress`, `mobile.ui.swipe`, `mobile.ui.setText`,
+`mobile.ui.clickText`, `mobile.ui.back`, and `mobile.ui.home`. None of them
+are in the Android platform defaults; all eight need an explicit
+`gateway.nodes.commands.allow` opt-in (see the allow example in
+`DEPLOYMENT.md`), and the phone must also have the in-app accessibility
+switch on with the accessibility service enabled. All eight commands are
+dangerous-classed and require a per-action operator approval (allow-once
+only, fail-closed when no approval channel is available) before each
+capture or action reaches the phone; the allow opt-in alone never lets an
+agent screenshot or touch the phone unattended. The dedicated
+`screen_capture` agent tool returns the screenshot as an image and goes
+through the same policy path.
+
+The five targeted actions (`tap`, `longPress`, `swipe`, `setText`,
+`clickText`) must carry `expectedPackage`: the foreground package reported
+by the preceding capture. The phone refuses the action if a different app
+is in the foreground when it executes, so an app switch between capture and
+action cannot redirect the touch. `back` and `home` are exempt because they
+are system navigation, not app-targeted. `clickText` matches the control
+label exactly; a substring such as "Delete" does not match "Delete
+account".
+
+If the plugin is disabled or uninstalled, these commands fail closed: the
+Gateway core rejects them with `PLUGIN_POLICY_MISSING` instead of
+forwarding them to the phone without the approval policy. Leaving the eight
+commands in `gateway.nodes.commands.allow` while the plugin is off is
+therefore safe, but they stay unusable until the plugin is enabled again.
+
 After a node expands its declared commands, capabilities, or permissions,
 reconnect it, inspect `openclaw nodes pending`, and approve the widened surface
 with `openclaw nodes approve <nodeRequestId>`. Removing declarations does not

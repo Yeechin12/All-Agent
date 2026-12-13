@@ -9,6 +9,10 @@ enum IOSDeviceSettingsBridgeError: Error {
     /// A web dashboard change arrived while the app was not in the foreground;
     /// consent and OS permission prompts must never start from the background.
     case appNotForeground
+    /// The app is in the foreground but no presenter can show the consent
+    /// prompt (detached or transitioning hierarchy). Distinct from the user
+    /// declining, which is a successful no-change reply.
+    case consentPresenterUnavailable
 }
 
 @MainActor
@@ -36,6 +40,7 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
     private var observers: [NSObjectProtocol] = []
     private var observationID = UUID()
     private var refreshTask: Task<Void, Never>?
+    private var healthScopeMigrationTask: Task<Void, Never>?
     private var updateUserScripts: (() -> Void)?
 
     init(
@@ -68,17 +73,27 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
         ] {
             self.observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    if name != UserDefaults.didChangeNotification { self?.refreshLocationAvailability() }
+                    if name != UserDefaults.didChangeNotification {
+                        self?.refreshLocationAvailability()
+                        // Foregrounding with the health switch on is the
+                        // moment to ask about read types added since the
+                        // user enabled sharing, instead of waiting for a
+                        // manual re-enable that may never come.
+                        self?.attemptHealthScopeMigration()
+                    }
                     self?.refresh()
                 }
             })
         }
         self.observeOwners()
         self.refreshLocationAvailability()
+        self.attemptHealthScopeMigration()
     }
 
     func detach() {
         self.retireDocument()
+        self.healthScopeMigrationTask?.cancel()
+        self.healthScopeMigrationTask = nil
         self.observationID = UUID()
         self.locationAvailabilityTask?.cancel()
         self.locationAvailabilityTask = nil
@@ -238,10 +253,17 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
                     return
                 }
                 self.refresh()
-                if error is IOSDeviceSettingsBridgeError {
-                    reply.finish(
-                        error: "Device settings can only be changed while OpenClaw is in the foreground "
-                            + "on this device.")
+                if let bridgeError = error as? IOSDeviceSettingsBridgeError {
+                    switch bridgeError {
+                    case .appNotForeground:
+                        reply.finish(
+                            error: "Device settings can only be changed while OpenClaw is in the foreground "
+                                + "on this device.")
+                    case .consentPresenterUnavailable:
+                        reply.finish(
+                            error: "OpenClaw could not show the consent prompt on this device. "
+                                + "Open the OpenClaw app and try again.")
+                    }
                 } else {
                     reply.finish(error: "Device settings could not be updated. Try again.")
                 }
@@ -272,23 +294,54 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
         return connection.hasSameControlUIInputs(as: current)
     }
 
-    /// Requests that can start a consent or OS permission prompt. Checked when
-    /// the queued request is applied, not when it arrived, so a request queued
-    /// in the foreground cannot pop a prompt after the app backgrounds.
+    /// Requests that can start a consent or OS permission prompt, or otherwise
+    /// enable a capability. Checked when the queued request is applied, not
+    /// when it arrived, so a request queued in the foreground cannot pop a
+    /// prompt after the app backgrounds.
+    ///
+    /// Revocations are exempt: turning a capability off (or location to off)
+    /// starts no prompt and must stay possible from the background, so a web
+    /// dashboard can always withdraw access. Non-capability values such as
+    /// appearance also need no prompt and stay allowed.
     static func requiresForeground(_ request: DeviceSettingsRequest) -> Bool {
         switch request {
-        case .set, .requestPermission: true
-        default: false
+        case .requestPermission:
+            return true
+        case let .set(key, value):
+            if key == .locationMode {
+                // Turning location off is a revocation; any other mode can prompt.
+                return value != .string("off")
+            }
+            if case .boolean(let enabled) = value {
+                return enabled
+            }
+            return false
+        default:
+            return false
         }
     }
 
     private func apply(_ request: DeviceSettingsRequest, sourceID: RequestIdentity) async throws -> Bool {
-        if Self.requiresForeground(request), UIApplication.shared.applicationState != .active {
+        let requiresForeground = Self.requiresForeground(request)
+        if requiresForeground, UIApplication.shared.applicationState != .active {
             throw IOSDeviceSettingsBridgeError.appNotForeground
         }
+        // A consent-gated change in the foreground whose prompt cannot be
+        // shown must fail loudly instead of looking like the user declined.
+        if case let .set(key, value) = request,
+           IOSDeviceSettingsConsent.required(
+               for: key,
+               value: value,
+               locationMode: Self.locationMode) != nil,
+           !self.consent.canConfirm(from: self.webView)
+        {
+            throw IOSDeviceSettingsBridgeError.consentPresenterUnavailable
+        }
         let isCurrent: @MainActor @Sendable () -> Bool = { [weak self] in self?.isCurrent(sourceID) == true }
+        // Revocations allowed in the background must also pass the actions'
+        // prompt-initiation gate, which they never actually prompt through.
         let canInitiate: @MainActor @Sendable () -> Bool = {
-            UIApplication.shared.applicationState == .active
+            !requiresForeground || UIApplication.shared.applicationState == .active
         }
         switch request {
         case .status:
@@ -324,8 +377,40 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
         return false
     }
 
+    /// Mirrors the actions' location mode read, for consent pre-checks.
+    private static var locationMode: OpenClawLocationMode {
+        UserDefaults.standard.string(forKey: "location.enabledMode")
+            .flatMap(OpenClawLocationMode.init(rawValue:)) ?? .off
+    }
+
     private func confirm(_ request: IOSDeviceSettingsConsent) async -> Bool {
         await self.consent.confirm(request, source: .webDashboard, from: self.webView)
+    }
+
+    /// Automatic health scope migration (see
+    /// `HealthAuthorization.migrateScopeIfNeeded`): only in the foreground,
+    /// only when the switch is on under an older scope, and only when the
+    /// consent disclosure can actually be shown — otherwise the attempt is
+    /// deferred to the next foregrounding instead of being recorded as a
+    /// decline. The consent is presented as this-device because the user is
+    /// looking at this device; no web request initiated it.
+    private func attemptHealthScopeMigration() {
+        guard self.webView != nil, self.healthScopeMigrationTask == nil,
+              UIApplication.shared.applicationState == .active,
+              !self.appModel.isAppleReviewDemoModeEnabled,
+              !self.appModel.isScreenshotFixtureModeEnabled,
+              HealthAuthorization.needsScopeMigration,
+              self.consent.canConfirm(from: self.webView)
+        else { return }
+        self.healthScopeMigrationTask = Task { @MainActor [weak self] in
+            await HealthAuthorization.migrateScopeIfNeeded { [weak self] in
+                guard let self else { return false }
+                return await self.consent.confirm(.healthSummary, source: .thisDevice, from: self.webView)
+            }
+            guard let self else { return }
+            self.healthScopeMigrationTask = nil
+            self.refresh()
+        }
     }
 
     private func readSnapshot(sourceID: RequestIdentity) async -> DeviceSettingsSnapshot? {

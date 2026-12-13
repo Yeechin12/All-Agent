@@ -29,4 +29,32 @@ struct HealthCommandsTests {
                 from: Data(#"{"period":"year"}"#.utf8))
         }
     }
+
+    @Test func `anchor source enum keeps the plain string wire format`() throws {
+        #expect(OpenClawHealthHeartRateZoneAnchorSource.allCases.map(\.rawValue)
+            == ["period", "recent7Days"])
+        let payload = OpenClawHealthSummaryPayload(
+            period: .today,
+            startISO: "2026-07-12T07:00:00Z",
+            endISO: "2026-07-12T18:30:00Z",
+            timeZoneIdentifier: "America/Los_Angeles",
+            stepCount: 100,
+            sleepDurationMinutes: 420,
+            restingHeartRateBpm: nil,
+            workoutCount: nil,
+            workoutDurationMinutes: nil,
+            heartRateZoneMinutes: ["rest": 10, "fatBurn": 0, "cardio": 0, "peak": 0],
+            heartRateZoneAnchorSource: .recent7Days,
+            daily: [OpenClawHealthDailyPoint(
+                dateISO: "2026-07-12",
+                stepCount: 100,
+                sleepDurationMinutes: 420,
+                restingHeartRateBpm: nil,
+                hrvMs: nil)])
+        let data = try JSONEncoder().encode(payload)
+        let json = String(decoding: data, as: UTF8.self)
+        #expect(json.contains(#""heartRateZoneAnchorSource":"recent7Days""#))
+        #expect(json.contains(#""dateISO":"2026-07-12""#))
+        #expect(try JSONDecoder().decode(OpenClawHealthSummaryPayload.self, from: data) == payload)
+    }
 }

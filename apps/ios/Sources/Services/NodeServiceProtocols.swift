@@ -145,7 +145,26 @@ struct WatchAppCommandAdmissionGate {
     /// trusted as fresh; paired-device clock skew is normally seconds.
     static let maxFutureSkewMs: Int64 = 60_000
 
-    private var recentCommandIDs: [String] = []
+    private var recentCommandIDs: [String]
+    private let defaults: UserDefaults?
+    private let synchronizeDefaults: (UserDefaults) -> Bool
+    /// Whether the most recent dedupe write reached disk; nil before the
+    /// first persisted admission. A failed synchronize means the in-memory
+    /// window still dedupes this process, but a relaunch could re-admit a
+    /// redelivered copy, so the failure is recorded instead of silent.
+    private(set) var lastDedupePersistSucceeded: Bool?
+    private static let persistedIDsKey = "watch.appCommand.recentIDs.v1"
+
+    init(
+        defaults: UserDefaults? = .standard,
+        synchronizeDefaults: @escaping (UserDefaults) -> Bool = { $0.synchronize() })
+    {
+        self.defaults = defaults
+        self.synchronizeDefaults = synchronizeDefaults
+        // Dedupe must survive relaunch: a queued stopTalk/startTalk copy can
+        // be redelivered after the phone app restarts.
+        self.recentCommandIDs = defaults?.stringArray(forKey: Self.persistedIDsKey) ?? []
+    }
 
     static func ttlMs(for command: OpenClawWatchAppCommand) -> Int64? {
         switch command {
@@ -176,6 +195,18 @@ struct WatchAppCommandAdmissionGate {
         if self.recentCommandIDs.count > Self.maxRecentCommandIDs {
             self.recentCommandIDs.removeFirst(
                 self.recentCommandIDs.count - Self.maxRecentCommandIDs)
+        }
+        if let defaults = self.defaults {
+            defaults.set(self.recentCommandIDs, forKey: Self.persistedIDsKey)
+            // Admission is ACKed to the Watch, so the dedupe record must be
+            // flushed before returning; a queued copy redelivered after a
+            // kill/relaunch would otherwise execute a second time.
+            let persisted = self.synchronizeDefaults(defaults)
+            self.lastDedupePersistSucceeded = persisted
+            if !persisted {
+                GatewayDiagnostics.log(
+                    "watch app command dedupe persist failed commandId=\(event.commandId)")
+            }
         }
         return .admit
     }

@@ -87,7 +87,10 @@ struct LocalDeviceSettingsScreen: View {
         .accessibilityIdentifier("LocalDeviceSettings")
         .background(LocalDeviceSettingsConsentAnchor(view: self.consentAnchor))
         .disabled(self.actionTask != nil)
-        .onAppear { self.isVisible = true }
+        .onAppear {
+            self.isVisible = true
+            self.attemptHealthScopeMigration()
+        }
         .onDisappear {
             self.isVisible = false
             // Do not cancel the action: once the user authorized a prompt, its
@@ -96,7 +99,10 @@ struct LocalDeviceSettingsScreen: View {
             self.consent.cancel()
         }
         .onChange(of: self.scenePhase) { _, phase in
-            if phase == .active { self.refreshID = UUID() }
+            if phase == .active {
+                self.refreshID = UUID()
+                self.attemptHealthScopeMigration()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
             self.refreshID = UUID()
@@ -290,6 +296,28 @@ struct LocalDeviceSettingsScreen: View {
         .accessibilityIdentifier("LocalDeviceSettings." + key.rawValue)
     }
 
+    /// Automatic health scope migration (see
+    /// `HealthAuthorization.migrateScopeIfNeeded`): when this screen is
+    /// visible in the foreground and sharing was enabled under an older
+    /// read scope, show the current consent disclosure and ask HealthKit
+    /// about the new types, instead of waiting for a manual re-enable.
+    /// Runs as the screen's action task so toggles stay disabled while the
+    /// consent or system prompt is up. Skipped (and retried on the next
+    /// appearance/foregrounding) when consent cannot be presented yet.
+    private func attemptHealthScopeMigration() {
+        guard self.actionTask == nil, self.isVisible, self.scenePhase == .active,
+              HealthAuthorization.needsScopeMigration,
+              self.consent.canConfirm(from: self.consentAnchor)
+        else { return }
+        self.actionTask = Task { @MainActor in
+            await HealthAuthorization.migrateScopeIfNeeded {
+                await self.consent.confirm(.healthSummary, from: self.consentAnchor)
+            }
+            self.actionTask = nil
+            self.refreshID = UUID()
+        }
+    }
+
     private func perform(_ request: DeviceSettingsRequest) {
         guard self.actionTask == nil, self.isVisible, self.scenePhase == .active else { return }
         self.errorText = nil
@@ -300,8 +328,13 @@ struct LocalDeviceSettingsScreen: View {
             // does not depend on them (lock screen, Notification Center, or
             // switching away mid-prompt must not discard an authorized result).
             let isCurrent: @MainActor @Sendable () -> Bool = { true }
+            // Read the live application state, not `scenePhase`: this closure
+            // captures a copy of the view struct, whose environment value is
+            // frozen at capture time and would keep reporting the phase from
+            // when the action started. `@State` visibility stays live through
+            // its shared storage.
             let canInitiate: @MainActor @Sendable () -> Bool = {
-                self.isVisible && self.scenePhase == .active
+                self.isVisible && UIApplication.shared.applicationState == .active
             }
             let confirm: @MainActor (IOSDeviceSettingsConsent) async -> Bool = {
                 await self.consent.confirm($0, from: self.consentAnchor)

@@ -2095,7 +2095,13 @@ private fun NodeApprovalScreen(
         Spacer(modifier = Modifier.height(12.dp))
         Text(
           text =
-            (pending.capabilities + pending.commands.map { if (it.startsWith("mobile.ui.")) "mobileUI" else it.substringBefore('.') })
+            (pending.capabilities + pending.commands.map { command ->
+                  when {
+                    command == "mobile.ui.observe" || command == "mobile.ui.act" -> "mobileUI"
+                    command.startsWith("mobile.ui.") || command == "mobile.screen.capture" -> "screenControl"
+                    else -> command.substringBefore('.')
+                  }
+                })
               .distinct()
               .sorted()
               .map { nodeApprovalCapabilityLabel(it).resolveNativeTextResource() }
@@ -2166,7 +2172,8 @@ private fun nodeApprovalCapabilityLabel(capability: String): NativeText =
     "device" -> nativeText("Device information")
     "debug" -> nativeText("Debug tools")
     "location" -> nativeText("Location")
-    "mobileUI" -> nativeText("Screen control")
+    "mobileUI" -> nativeText("Mobile UI")
+    "screenControl" -> nativeText("Screen control")
     "motion" -> nativeText("Motion")
     "notifications" -> nativeText("Notifications")
     "photos" -> nativeText("Photos")

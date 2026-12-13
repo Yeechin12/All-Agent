@@ -73,6 +73,59 @@ import WatchKit
                 false
             }
         }
+
+        /// Identity of the logical payload, excluding the transport it
+        /// arrived on: the same payload redelivered as a queued
+        /// transferUserInfo copy must not occupy a second deferred slot.
+        var dedupeKey: String {
+            func component(_ value: String?) -> String {
+                guard let value else { return "-" }
+                return "\(value.utf8.count):\(value)"
+            }
+            func timestamp(_ value: Int64?) -> String {
+                value.map(String.init) ?? "-"
+            }
+            return switch self {
+            case let .notification(message, _):
+                [
+                    "notify",
+                    component(message.gatewayStableID),
+                    component(message.id),
+                    timestamp(message.sentAtMs),
+                    component(message.title),
+                    component(message.body),
+                ].joined(separator: "|")
+            case let .execApprovalPrompt(message, _):
+                [
+                    "prompt",
+                    component(message.approval.gatewayStableID),
+                    component(message.approval.id),
+                    timestamp(message.sentAtMs),
+                    component(message.resetResolutionAttemptId),
+                ].joined(separator: "|")
+            case let .execApprovalResolved(message):
+                [
+                    "resolved",
+                    component(message.gatewayStableID),
+                    component(message.approvalId),
+                    timestamp(message.resolvedAtMs),
+                ].joined(separator: "|")
+            case let .execApprovalExpired(message):
+                [
+                    "expired",
+                    component(message.gatewayStableID),
+                    component(message.approvalId),
+                    timestamp(message.expiredAtMs),
+                ].joined(separator: "|")
+            case let .execApprovalSnapshot(message, _):
+                [
+                    "snapshot",
+                    component(message.gatewayStableID),
+                    component(message.snapshotId),
+                    timestamp(message.sentAtMs),
+                ].joined(separator: "|")
+            }
+        }
     }
 
     private struct PersistedState: Codable {
@@ -336,8 +389,23 @@ import WatchKit
         self.execApprovalReviewStatusAt = Date()
     }
 
-    func consume(message: WatchNotifyMessage, transport: String) {
-        guard self.routeGatewayPayload(.notification(message: message, transport: transport)) else { return }
+    enum NotifyConsumeOutcome: Equatable {
+        case displayed
+        case duplicate
+        case deferredOtherGateway
+        case dropped
+    }
+
+    @discardableResult
+    func consume(message: WatchNotifyMessage, transport: String) -> NotifyConsumeOutcome {
+        switch self.routeGatewayPayloadOutcome(.notification(message: message, transport: transport)) {
+        case .proceed:
+            break
+        case .deferred:
+            return .deferredOtherGateway
+        case .dropped:
+            return .dropped
+        }
         let messageID = message.id?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let deliveryKey = self.deliveryKey(
@@ -347,7 +415,7 @@ import WatchKit
             sentAtMs: message.sentAtMs)
         guard !self.recentDeliveryKeys.contains(deliveryKey) else {
             Self.logger.notice("watch notify dropped: duplicate delivery")
-            return
+            return .duplicate
         }
         // An older copy arriving after a newer notification (cross-transport
         // reordering, deferred replay) must not overwrite it. The guard is
@@ -358,7 +426,7 @@ import WatchKit
            sentAtMs < lastSentAtMs
         {
             Self.logger.notice("watch notify dropped: stale sentAtMs")
-            return
+            return .dropped
         }
 
         let normalizedTitle = message.title.isEmpty ? "OpenClaw" : message.title
@@ -409,6 +477,7 @@ import WatchKit
                 risk: message.risk,
                 stillCurrent: { self.lastDeliveryKey == deliveryKey })
         }
+        return .displayed
     }
 
     func consume(
@@ -872,6 +941,44 @@ extension WatchInboxStore {
         self.persistState()
     }
 
+    /// Unfreezes the exact attempt the iPhone refused to take custody of
+    /// (admission rejected, or the queued decision expired on the phone
+    /// before its gateway returned). Snapshot merges deliberately preserve
+    /// resolving state, so without this reset the buttons stayed disabled
+    /// forever. Matching is by approval plus the unique attempt ID; the
+    /// gateway must also match when the phone could name it (an unscoped
+    /// legacy rejection cannot, and the attempt ID alone is unguessable).
+    /// A reset for a retired attempt is a no-op, so a late reset can never
+    /// unlock a newer in-flight decision.
+    @discardableResult
+    func resetExecApprovalResolution(
+        approvalId: String,
+        gatewayStableID: String?,
+        attemptID: String) -> Bool
+    {
+        guard let approvalKey = WatchApprovalID.key(approvalId), !attemptID.isEmpty else {
+            return false
+        }
+        let gatewayKey = WatchGatewayID.key(gatewayStableID)
+        guard let index = self.execApprovals.firstIndex(where: { record in
+            guard WatchApprovalID.key(record.approvalID) == approvalKey,
+                  let activeAttemptID = record.activeResolutionAttemptID,
+                  WatchOpaqueUTF8Key(activeAttemptID) == WatchOpaqueUTF8Key(attemptID)
+            else { return false }
+            guard let gatewayKey else { return true }
+            return WatchGatewayID.key(record.approval.gatewayStableID) == gatewayKey
+        }) else { return false }
+
+        let decision = self.execApprovals[index].pendingDecision
+        self.execApprovals[index].isResolving = false
+        self.execApprovals[index].pendingDecision = nil
+        self.execApprovals[index].activeResolutionAttemptID = nil
+        self.execApprovals[index].status = WatchExecApprovalStatus(code: .retry, decision: decision)
+        self.execApprovals[index].statusAt = Date()
+        self.persistState()
+        return true
+    }
+
     private func upsertExecApproval(
         _ approval: WatchExecApprovalItem,
         transport: String,
@@ -985,24 +1092,47 @@ extension WatchInboxStore {
 // MARK: - Gateway routing and persistence
 
 extension WatchInboxStore {
+    enum GatewayRouteOutcome: Equatable {
+        case proceed
+        case deferred
+        case dropped
+    }
+
     private func routeGatewayPayload(_ payload: DeferredGatewayPayload) -> Bool {
+        self.routeGatewayPayloadOutcome(payload) == .proceed
+    }
+
+    private func routeGatewayPayloadOutcome(_ payload: DeferredGatewayPayload) -> GatewayRouteOutcome {
         guard let incomingGatewayID = WatchGatewayID.exact(payload.gatewayStableID) else {
-            return false
+            return .dropped
         }
-        guard let activeSnapshot = appSnapshot else { return true }
+        guard let activeSnapshot = appSnapshot else { return .proceed }
         let activeGatewayID = WatchGatewayID.exact(activeSnapshot.gatewayStableID)
-        guard !Self.gatewayIDsMatch(incomingGatewayID, activeGatewayID) else { return true }
+        guard !Self.gatewayIDsMatch(incomingGatewayID, activeGatewayID) else { return .proceed }
         if let payloadSentAtMs = payload.sentAtMs,
            let snapshotSentAtMs = activeSnapshot.sentAtMs,
            payloadSentAtMs <= snapshotSentAtMs
         {
-            return false
+            return .dropped
         }
+        let nowMs = Self.nowMs()
         if WatchDeferredPayloadOrdering.isExpired(
             expiresAtMs: payload.expiresAtMs,
-            nowMs: Self.nowMs())
+            nowMs: nowMs)
         {
-            return false
+            return .dropped
+        }
+        // Expired entries must not hold slots against live payloads, and a
+        // redelivered copy of an already-deferred payload (for example the
+        // queued transferUserInfo twin of a rejected interactive send from
+        // an older phone build) must not occupy a second slot.
+        self.deferredGatewayPayloads.removeAll {
+            WatchDeferredPayloadOrdering.isExpired(expiresAtMs: $0.expiresAtMs, nowMs: nowMs)
+        }
+        guard !self.deferredGatewayPayloads.contains(where: { $0.dedupeKey == payload.dedupeKey })
+        else {
+            self.persistState()
+            return .deferred
         }
 
         self.deferredGatewayPayloads.append(payload)
@@ -1011,7 +1141,7 @@ extension WatchInboxStore {
                 self.deferredGatewayPayloads.count - Self.maxDeferredGatewayPayloads)
         }
         self.persistState()
-        return false
+        return .deferred
     }
 
     private func acceptsGatewayOwner(_ gatewayStableID: String?) -> Bool {
@@ -1446,6 +1576,9 @@ extension WatchInboxStore {
             lastNotifyGatewayStableID: lastNotifyGatewayStableID)
         guard let data = try? JSONEncoder().encode(state) else { return }
         self.defaults.set(data, forKey: Self.persistedStateKey)
+        if !self.defaults.synchronize() {
+            Self.logger.error("watch inbox persistState synchronize failed")
+        }
     }
 
     private func deliveryKey(messageID: String?, title: String, body: String, sentAtMs: Int64?) -> String {

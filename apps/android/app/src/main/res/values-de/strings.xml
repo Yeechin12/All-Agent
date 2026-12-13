@@ -1,5 +1,6 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">OpenClaw Node</string>
+    <string name="accessibility_screen_control_description">All-Agent-Bildschirmsteuerung: Ermöglicht dem Assistenten, Ihren Bildschirminhalt anzusehen und zu lesen und in Ihrem Namen zu tippen, zu wischen und Text einzugeben. Aktivieren Sie dies nur, wenn Sie dem Assistenten Ihr Telefon anvertrauen.</string>
     <string name="trust_this_gateway">Diesem Gateway vertrauen?</string>
     <string name="trust_and_continue">Vertrauen und fortfahren</string>
     <string name="cancel">Abbrechen</string>

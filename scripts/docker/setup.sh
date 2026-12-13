@@ -34,6 +34,18 @@ fail() {
   exit 1
 }
 
+# .env holds the gateway token. Restrict it to owner-only as soon as the
+# script starts so a manually copied .env (cp preserves neither 600 nor
+# intent) and every early-failure path below are covered, not just the
+# upsert_env write at the end. A chmod failure is fatal: continuing would
+# leave the token readable by other local users without telling anyone.
+secure_env_file() {
+  if [[ -f "$ENV_FILE" ]] && ! chmod 600 "$ENV_FILE"; then
+    fail "Could not restrict permissions on $ENV_FILE (chmod 600 failed). Fix its permissions manually, then re-run setup."
+  fi
+}
+secure_env_file
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --offline)
@@ -806,6 +818,10 @@ upsert_env "$ENV_FILE" \
   OTEL_SEMCONV_STABILITY_OPT_IN \
   OPENCLAW_OTEL_PRELOADED \
   OPENCLAW_SKIP_ONBOARDING
+
+# upsert_env replaced .env via a mktemp file (already 600); re-assert
+# owner-only permissions in case that ever changes, and fail loudly if not.
+secure_env_file
 
 if [[ -n "$OFFLINE_MODE" ]]; then
   require_local_docker_image "$IMAGE_NAME"

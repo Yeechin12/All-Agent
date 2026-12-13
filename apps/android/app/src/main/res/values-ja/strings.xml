@@ -1,5 +1,6 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">OpenClaw Node</string>
+    <string name="accessibility_screen_control_description">All-Agent 画面制御：アシスタントが画面内容を表示・読み取りし、あなたに代わってタップ、スワイプ、テキスト入力を行えるようにします。スマートフォンをアシスタントに任せて信頼できる場合にのみ有効にしてください。</string>
     <string name="trust_this_gateway">このゲートウェイを信頼しますか？</string>
     <string name="trust_and_continue">信頼して続行</string>
     <string name="cancel">キャンセル</string>
