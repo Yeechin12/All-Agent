@@ -666,6 +666,103 @@ struct WatchRelayHardeningTests {
         #expect(result.transport == "transferUserInfo")
     }
 
+    @Test(arguments: ["setup_expired", "stale_or_expired", "unsupported_payload"])
+    func `explicit watch rejection is reported, not converted to a queued retry`(
+        reason: String) async
+    {
+        // A rejected DirectNode setup must surface as failure in the UI, and
+        // an expired notification must never report queuedForDelivery.
+        let enqueued = Mutex(false)
+        await #expect(throws: WatchMessageAcknowledgmentError.self) {
+            try await WatchConnectivityTransport.deliverPayload(
+                prepareSession: {},
+                sendImmediately: { _ in
+                    throw WatchMessageAcknowledgmentError.rejected(reason)
+                },
+                enqueue: { _ in
+                    enqueued.withLock { $0 = true }
+                    return (transport: "transferUserInfo", queuedForDelivery: true)
+                })
+        }
+        #expect(!enqueued.withLock { $0 })
+    }
+
+    @Test func `deferred other gateway rejection reports queued without a second copy`() async throws {
+        // The Watch already stored the notification in its deferred queue;
+        // queueing a phone-side copy would occupy another deferred slot.
+        let enqueued = Mutex(false)
+        let result = try await WatchConnectivityTransport.deliverPayload(
+            prepareSession: {},
+            sendImmediately: { _ in
+                throw WatchMessageAcknowledgmentError.rejected("deferred_other_gateway")
+            },
+            enqueue: { _ in
+                enqueued.withLock { $0 = true }
+                return (transport: "transferUserInfo", queuedForDelivery: true)
+            })
+        #expect(!result.deliveredImmediately)
+        #expect(result.queuedForDelivery)
+        #expect(result.transport == "watchDeferred")
+        #expect(!enqueued.withLock { $0 })
+    }
+
+    @Test func `expired notification payload is detected before queueing`() {
+        let nowMs: Int64 = 1_000_000
+        func payload(expiresAtMs: Int64?) -> [String: Any] {
+            var payload: [String: Any] = [
+                "type": OpenClawWatchPayloadType.notify.rawValue,
+                "title": "Hi",
+                "body": "There",
+            ]
+            payload["expiresAtMs"] = expiresAtMs
+            return payload
+        }
+        #expect(WatchConnectivityTransport.isExpiredNotificationPayload(
+            payload(expiresAtMs: nowMs - 1), nowMs: nowMs))
+        #expect(WatchConnectivityTransport.isExpiredNotificationPayload(
+            payload(expiresAtMs: nowMs), nowMs: nowMs))
+        #expect(!WatchConnectivityTransport.isExpiredNotificationPayload(
+            payload(expiresAtMs: nowMs + 1), nowMs: nowMs))
+        #expect(!WatchConnectivityTransport.isExpiredNotificationPayload(
+            payload(expiresAtMs: nil), nowMs: nowMs))
+    }
+
+    @Test func `transport failure still falls back to the queued copy`() async throws {
+        let result = try await WatchConnectivityTransport.deliverPayload(
+            prepareSession: {},
+            sendImmediately: { _ in throw URLError(.networkConnectionLost) },
+            enqueue: { _ in (transport: "transferUserInfo", queuedForDelivery: true) })
+        #expect(!result.deliveredImmediately)
+        #expect(result.queuedForDelivery)
+        #expect(result.transport == "transferUserInfo")
+    }
+
+    @Test func `reset only prompt payload is marked on the wire`() {
+        let stub = WatchMessagingPayloadCodec.encodeExecApprovalPromptPayload(
+            OpenClawWatchExecApprovalPromptMessage(
+                approval: OpenClawWatchExecApprovalItem(
+                    id: "approval-1",
+                    gatewayStableID: "gateway-1",
+                    commandText: "",
+                    allowedDecisions: []),
+                sentAtMs: 100,
+                resetResolutionAttemptId: "attempt-1"))
+        #expect(stub["resolutionResetOnly"] as? Bool == true)
+        #expect(stub["resetResolutionAttemptId"] as? String == "attempt-1")
+
+        // A real retry prompt carries decisions and must not be reset-only.
+        let retry = WatchMessagingPayloadCodec.encodeExecApprovalPromptPayload(
+            OpenClawWatchExecApprovalPromptMessage(
+                approval: OpenClawWatchExecApprovalItem(
+                    id: "approval-1",
+                    gatewayStableID: "gateway-1",
+                    commandText: "echo hi",
+                    allowedDecisions: [.allowOnce, .deny]),
+                sentAtMs: 100,
+                resetResolutionAttemptId: "attempt-1"))
+        #expect(retry["resolutionResetOnly"] == nil)
+    }
+
     @Test func `app command gate expires stale commands and dedupes by command id`() {
         var gate = WatchAppCommandAdmissionGate(defaults: nil)
         let nowMs: Int64 = 1_000_000
@@ -718,6 +815,64 @@ struct WatchRelayHardeningTests {
         #expect(!gate.beginActivation())
         gate.markInactive()
         #expect(gate.beginActivation())
+    }
+
+    @Test func `activation gate reconciles stale success against live state without delegate callbacks`() {
+        // watchOS never delivers sessionDidBecomeInactive/Deactivate, so a
+        // recorded success must not block reactivation once the live session
+        // state is no longer activated.
+        let gate = WatchSessionActivationGate()
+        #expect(gate.beginActivationIfNeeded(activationState: .notActivated))
+        // Already activating: a second attempt must not restart it.
+        #expect(!gate.beginActivationIfNeeded(activationState: .inactive))
+        gate.complete(activated: true, errorDescription: nil)
+        #expect(!gate.beginActivationIfNeeded(activationState: .activated))
+        // Session silently dropped out of .activated: reactivate.
+        #expect(gate.beginActivationIfNeeded(activationState: .inactive))
+        gate.complete(activated: true, errorDescription: nil)
+        #expect(gate.beginActivationIfNeeded(activationState: .notActivated))
+        gate.complete(activated: false, errorDescription: "boom")
+        // A failed generation stays retryable.
+        #expect(gate.beginActivationIfNeeded(activationState: .inactive))
+    }
+
+    @Test func `reachability recovery only reactivates a reachable non-activated session`() {
+        #expect(WatchSessionActivationGate.shouldReactivate(
+            activationState: .inactive, isReachable: true))
+        #expect(WatchSessionActivationGate.shouldReactivate(
+            activationState: .notActivated, isReachable: true))
+        #expect(!WatchSessionActivationGate.shouldReactivate(
+            activationState: .activated, isReachable: true))
+        #expect(!WatchSessionActivationGate.shouldReactivate(
+            activationState: .inactive, isReachable: false))
+    }
+
+    @Test func `app command dedupe synchronize failure is recorded`() throws {
+        let suite = try #require(UserDefaults(suiteName: "watch-gate-test-\(UUID().uuidString)"))
+        func event(_ id: String) -> WatchAppCommandEvent {
+            WatchAppCommandEvent(
+                commandId: id,
+                command: .stopTalk,
+                sessionKey: nil,
+                gatewayStableID: nil,
+                text: nil,
+                sentAtMs: 2_000_000,
+                transport: "transferUserInfo")
+        }
+        var failing = WatchAppCommandAdmissionGate(
+            defaults: suite,
+            synchronizeDefaults: { _ in false })
+        #expect(failing.lastDedupePersistSucceeded == nil)
+        #expect(failing.admit(event("y"), nowMs: 2_000_000) == .admit)
+        #expect(failing.lastDedupePersistSucceeded == false)
+        // In-memory dedupe still applies within this process.
+        #expect(failing.admit(event("y"), nowMs: 2_000_000) == .duplicate)
+
+        var succeeding = WatchAppCommandAdmissionGate(
+            defaults: suite,
+            synchronizeDefaults: { _ in true })
+        #expect(succeeding.admit(event("z"), nowMs: 2_000_000) == .admit)
+        #expect(succeeding.lastDedupePersistSucceeded == true)
     }
 
     @Test func `reply observation backoff doubles to a five minute cap`() {

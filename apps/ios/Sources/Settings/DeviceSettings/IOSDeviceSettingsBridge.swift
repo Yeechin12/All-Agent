@@ -40,6 +40,7 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
     private var observers: [NSObjectProtocol] = []
     private var observationID = UUID()
     private var refreshTask: Task<Void, Never>?
+    private var healthScopeMigrationTask: Task<Void, Never>?
     private var updateUserScripts: (() -> Void)?
 
     init(
@@ -72,17 +73,27 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
         ] {
             self.observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    if name != UserDefaults.didChangeNotification { self?.refreshLocationAvailability() }
+                    if name != UserDefaults.didChangeNotification {
+                        self?.refreshLocationAvailability()
+                        // Foregrounding with the health switch on is the
+                        // moment to ask about read types added since the
+                        // user enabled sharing, instead of waiting for a
+                        // manual re-enable that may never come.
+                        self?.attemptHealthScopeMigration()
+                    }
                     self?.refresh()
                 }
             })
         }
         self.observeOwners()
         self.refreshLocationAvailability()
+        self.attemptHealthScopeMigration()
     }
 
     func detach() {
         self.retireDocument()
+        self.healthScopeMigrationTask?.cancel()
+        self.healthScopeMigrationTask = nil
         self.observationID = UUID()
         self.locationAvailabilityTask?.cancel()
         self.locationAvailabilityTask = nil
@@ -374,6 +385,32 @@ final class IOSDeviceSettingsBridge: NSObject, WKScriptMessageHandlerWithReply {
 
     private func confirm(_ request: IOSDeviceSettingsConsent) async -> Bool {
         await self.consent.confirm(request, source: .webDashboard, from: self.webView)
+    }
+
+    /// Automatic health scope migration (see
+    /// `HealthAuthorization.migrateScopeIfNeeded`): only in the foreground,
+    /// only when the switch is on under an older scope, and only when the
+    /// consent disclosure can actually be shown — otherwise the attempt is
+    /// deferred to the next foregrounding instead of being recorded as a
+    /// decline. The consent is presented as this-device because the user is
+    /// looking at this device; no web request initiated it.
+    private func attemptHealthScopeMigration() {
+        guard self.webView != nil, self.healthScopeMigrationTask == nil,
+              UIApplication.shared.applicationState == .active,
+              !self.appModel.isAppleReviewDemoModeEnabled,
+              !self.appModel.isScreenshotFixtureModeEnabled,
+              HealthAuthorization.needsScopeMigration,
+              self.consent.canConfirm(from: self.webView)
+        else { return }
+        self.healthScopeMigrationTask = Task { @MainActor [weak self] in
+            await HealthAuthorization.migrateScopeIfNeeded { [weak self] in
+                guard let self else { return false }
+                return await self.consent.confirm(.healthSummary, source: .thisDevice, from: self.webView)
+            }
+            guard let self else { return }
+            self.healthScopeMigrationTask = nil
+            self.refresh()
+        }
     }
 
     private func readSnapshot(sourceID: RequestIdentity) async -> DeviceSettingsSnapshot? {

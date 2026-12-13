@@ -3,26 +3,61 @@ import HealthKit
 import OpenClawKit
 
 /// Coordinates one shared HealthKit authorization prompt for concurrent
-/// `enable()` callers without letting any single caller poison the others.
+/// `enable()` callers without letting any single caller poison the others,
+/// and without the system prompt itself appearing after the user cancelled
+/// or turned the switch off.
 ///
 /// The prompt itself is shared (HealthKit must never see two at once), but
-/// every caller waits on its own continuation: cancelling one caller, or
-/// `disable()` invalidating the current generation, resumes only the affected
-/// waiters and never commits the sharing switch for them. A caller that
-/// re-enables while a prompt from before a `disable()` is still on screen
-/// joins that same prompt under the new generation instead of stacking a
-/// second one. The in-flight slot is cleared before waiters resume, so a
-/// caller arriving after completion starts fresh rather than inheriting the
-/// finished prompt's result.
+/// every caller waits on its own continuation tagged with the revocation
+/// generation it started in: cancelling one caller, or `disable()`
+/// invalidating the current generation, resumes only the affected waiters
+/// and never commits the sharing switch for them. A caller that re-enables
+/// while a prompt from before a `disable()` is already on screen joins that
+/// same prompt under the new generation instead of stacking a second one.
+/// The in-flight slot is cleared before waiters resume, so a caller arriving
+/// after completion starts fresh rather than inheriting the finished
+/// prompt's result.
+///
+/// Prompt initiation is gated at the last possible moment. Scheduling the
+/// starter (which hops to the main actor and through
+/// `PermissionRequestBridge`) does not count as starting: the starter must
+/// call the `beginRequest` gate it is handed, which re-checks — under the
+/// same lock `disable()` and waiter cancellation take — that the prompt is
+/// still the current one and at least one waiter from the current
+/// generation is still waiting, and only then invokes the actual
+/// `requestAuthorization` call, still under that lock. A `disable()` or
+/// cancellation therefore either lands before the gate (the request is
+/// never submitted and no prompt appears) or after it (the request was
+/// already submitted to HealthKit, which offers no way to retract it, so
+/// the prompt may still appear; its result cannot commit for the revoked
+/// generation). That post-submission window is the residual risk: it is
+/// bounded by the synchronous `requestAuthorization` call itself, not by
+/// any scheduling delay.
 final class HealthEnableCoordinator: @unchecked Sendable {
-    typealias PromptStarter = @Sendable (@Sendable (Result<Bool, any Error>) -> Void) -> Void
+    /// Starts one shared prompt. `beginRequest` must wrap the synchronous
+    /// system request call (e.g. `HKHealthStore.requestAuthorization`): it
+    /// runs the closure only if the prompt may still start, and returns
+    /// whether it did. When it returns false the starter must not submit
+    /// any request; it should still call `completion` so its own plumbing
+    /// unwinds, but the coordinator has already resumed or dropped the
+    /// affected waiters and ignores that completion.
+    // The request closure itself is deliberately not `@Sendable`: it runs
+    // synchronously on the starter's thread (the main actor) inside the
+    // gate, and captures main-actor state such as the `HKHealthStore`.
+    typealias PromptStarter = @Sendable (
+        _ beginRequest: @Sendable (() -> Void) -> Bool,
+        _ completion: @escaping @Sendable (Result<Bool, any Error>) -> Void) -> Void
 
     private let lock = NSLock()
     private let startPrompt: PromptStarter
     private var generationValue: UInt64 = 0
-    private var waiters: [UUID: CheckedContinuation<Bool, any Error>] = [:]
+    private var waiters: [UUID: (generation: UInt64, continuation: CheckedContinuation<Bool, any Error>)] = [:]
     private var promptToken: UUID?
-    private var promptStarted = false
+    /// True only once the gate has actually submitted the system request.
+    /// Before that, `disable()`/cancellation drops the token and the gate
+    /// refuses to start; after that, the prompt is HealthKit's and a later
+    /// re-enable joins it instead of stacking a second prompt.
+    private var promptRequestSubmitted = false
 
     init(startPrompt: @escaping PromptStarter) {
         self.startPrompt = startPrompt
@@ -44,6 +79,12 @@ final class HealthEnableCoordinator: @unchecked Sendable {
         self.lock.withLock { self.waiters.count }
     }
 
+    /// Whether the system request has actually been submitted; exposed for
+    /// tests so they can pin the before/after-gate distinction.
+    var promptRequestIsSubmitted: Bool {
+        self.lock.withLock { self.promptRequestSubmitted }
+    }
+
     /// Runs `write` under the same lock `disable()` takes, so the generation
     /// check and the switch write are atomic against a concurrent revocation.
     func commit(generation: UInt64, write: () -> Void) -> Bool {
@@ -55,17 +96,18 @@ final class HealthEnableCoordinator: @unchecked Sendable {
     }
 
     /// Invalidates the current generation and cancels every waiter. A prompt
-    /// that has not actually started yet is dropped so it never appears after
-    /// revocation; one already on screen stays joinable by a later re-enable,
-    /// but its result can no longer commit for the cancelled waiters.
+    /// whose system request has not been submitted yet is dropped so it
+    /// never appears after revocation; one already submitted stays joinable
+    /// by a later re-enable, but its result can no longer commit for the
+    /// cancelled waiters.
     func disable(write: () -> Void) {
         let pending: [CheckedContinuation<Bool, any Error>]
         self.lock.lock()
         self.generationValue &+= 1
         write()
-        pending = Array(self.waiters.values)
+        pending = self.waiters.values.map(\.continuation)
         self.waiters.removeAll()
-        if !self.promptStarted {
+        if !self.promptRequestSubmitted {
             self.promptToken = nil
         }
         self.lock.unlock()
@@ -74,10 +116,15 @@ final class HealthEnableCoordinator: @unchecked Sendable {
         }
     }
 
-    /// Joins the in-flight prompt, or starts it if this is the first waiter.
-    /// Throws `CancellationError` if this caller is cancelled or a `disable()`
-    /// invalidates it while waiting; other waiters are unaffected.
-    func awaitPrompt() async throws -> Bool {
+    /// Joins the in-flight prompt, or schedules it if this is the first
+    /// waiter. The caller must pass the generation it captured when its
+    /// enable began: a caller that was still doing preliminary work (the
+    /// consent dialog, the authorization-status check) while a `disable()`
+    /// landed is rejected here instead of starting or joining a prompt
+    /// after revocation. Throws `CancellationError` if this caller is
+    /// cancelled or a `disable()` invalidates it while waiting; other
+    /// waiters are unaffected.
+    func awaitPrompt(generation: UInt64) async throws -> Bool {
         let waiterID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {
@@ -92,16 +139,21 @@ final class HealthEnableCoordinator: @unchecked Sendable {
                 }
                 var tokenToStart: UUID?
                 self.lock.lock()
-                self.waiters[waiterID] = continuation
+                guard generation == self.generationValue else {
+                    self.lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.waiters[waiterID] = (generation, continuation)
                 if self.promptToken == nil {
                     let token = UUID()
                     self.promptToken = token
-                    self.promptStarted = false
+                    self.promptRequestSubmitted = false
                     tokenToStart = token
                 }
                 self.lock.unlock()
                 if let tokenToStart {
-                    self.startPromptIfCurrent(token: tokenToStart)
+                    self.startPrompt(token: tokenToStart)
                 }
             }
         } onCancel: { [weak self] in
@@ -110,20 +162,60 @@ final class HealthEnableCoordinator: @unchecked Sendable {
     }
 
     private func cancelWaiter(_ waiterID: UUID) {
-        let continuation = self.lock.withLock { self.waiters.removeValue(forKey: waiterID) }
+        let continuation: CheckedContinuation<Bool, any Error>? = self.lock.withLock {
+            let removed = self.waiters.removeValue(forKey: waiterID)?.continuation
+            // The last waiter leaving before submission retires the prompt:
+            // the scheduled starter's gate will refuse, so cancelling the
+            // only enable cannot leave a prompt to appear on its own.
+            if removed != nil, self.waiters.isEmpty, !self.promptRequestSubmitted {
+                self.promptToken = nil
+            }
+            return removed
+        }
         continuation?.resume(throwing: CancellationError())
     }
 
-    private func startPromptIfCurrent(token: UUID) {
-        let shouldStart = self.lock.withLock { () -> Bool in
-            guard self.promptToken == token, !self.promptStarted else { return false }
-            self.promptStarted = true
-            return true
+    private func startPrompt(token: UUID) {
+        let beginRequest: @Sendable (() -> Void) -> Bool = { [weak self] request in
+            guard let self else { return false }
+            return self.beginPromptRequest(token: token, request: request)
         }
-        guard shouldStart else { return }
-        self.startPrompt { [weak self] result in
+        self.startPrompt(beginRequest) { [weak self] result in
             self?.finishPrompt(token: token, result: result)
         }
+    }
+
+    /// The last-moment gate described on the type: validates currency and
+    /// submits the system request atomically against `disable()` and waiter
+    /// cancellation. Returns false without running `request` when the
+    /// prompt was revoked, superseded, or abandoned by every waiter.
+    private func beginPromptRequest(token: UUID, request: () -> Void) -> Bool {
+        var abandoned: [CheckedContinuation<Bool, any Error>] = []
+        self.lock.lock()
+        let hasCurrentWaiter = self.waiters.values.contains { $0.generation == self.generationValue }
+        guard self.promptToken == token, !self.promptRequestSubmitted, hasCurrentWaiter else {
+            // Retire only our own slot: a token mismatch means a newer
+            // prompt owns the waiters now and they must not be touched.
+            if self.promptToken == token, !self.promptRequestSubmitted {
+                self.promptToken = nil
+                abandoned = self.waiters.values.map(\.continuation)
+                self.waiters.removeAll()
+            }
+            self.lock.unlock()
+            for continuation in abandoned {
+                continuation.resume(throwing: CancellationError())
+            }
+            return false
+        }
+        self.promptRequestSubmitted = true
+        // Submitted under the lock so a concurrent disable()/cancel either
+        // strictly precedes submission (and the checks above refused) or
+        // strictly follows it. `requestAuthorization` only enqueues work
+        // with HealthKit and calls its completion asynchronously, so this
+        // cannot re-enter the coordinator on this thread.
+        request()
+        self.lock.unlock()
+        return true
     }
 
     private func finishPrompt(token: UUID, result: Result<Bool, any Error>) {
@@ -136,8 +228,8 @@ final class HealthEnableCoordinator: @unchecked Sendable {
         // Clear before resuming: a caller that arrives from here on must not
         // be handed this finished prompt's result.
         self.promptToken = nil
-        self.promptStarted = false
-        pending = Array(self.waiters.values)
+        self.promptRequestSubmitted = false
+        pending = self.waiters.values.map(\.continuation)
         self.waiters.removeAll()
         self.lock.unlock()
         for continuation in pending {
@@ -167,8 +259,10 @@ enum HealthAuthorization {
     static let scopeVersionKey = "health.summary.scopeVersion"
     /// Bump whenever `readTypes` grows. Version 1 was steps/sleep/resting/
     /// workouts; version 2 added HRV, blood oxygen, and heart rate. Users who
-    /// enabled under an older scope are re-asked for just the new types the
-    /// next time `enable()` runs (HealthKit only prompts for undecided types).
+    /// enabled under an older scope are re-asked for just the new types by
+    /// `migrateScopeIfNeeded` when the app next foregrounds with the switch
+    /// on, or by the next manual `enable()` (HealthKit only prompts for
+    /// undecided types).
     static let currentScopeVersion = 2
 
     static var isAvailable: Bool {
@@ -203,7 +297,7 @@ enum HealthAuthorization {
         ]
     }
 
-    private static let coordinator = HealthEnableCoordinator { completion in
+    private static let coordinator = HealthEnableCoordinator { beginRequest, completion in
         Task { @MainActor in
             let store = HKHealthStore()
             let readTypes = HealthAuthorization.readTypes
@@ -211,11 +305,20 @@ enum HealthAuthorization {
             // The shared prompt deliberately has no single caller's isCurrent:
             // each waiter applies its own currency/cancellation/generation
             // check before committing, so one stale caller cannot cancel the
-            // prompt out from under a fresh one.
+            // prompt out from under a fresh one. Whether the prompt may
+            // start at all is the coordinator gate's decision, taken at the
+            // moment of submission below: if every waiter cancelled or a
+            // disable() landed while this task was hopping to the main
+            // actor, `beginRequest` refuses and no prompt ever appears.
             let granted = await PermissionRequestBridge.awaitRequest(isCurrent: { true }) { bridgeCompletion in
-                store.requestAuthorization(toShare: [], read: readTypes) { @Sendable success, error in
-                    if let error { errorBox.store(error) }
-                    bridgeCompletion(success && error == nil)
+                let submitted = beginRequest {
+                    store.requestAuthorization(toShare: [], read: readTypes) { @Sendable success, error in
+                        if let error { errorBox.store(error) }
+                        bridgeCompletion(success && error == nil)
+                    }
+                }
+                if !submitted {
+                    bridgeCompletion(false)
                 }
             }
             if granted {
@@ -228,8 +331,19 @@ enum HealthAuthorization {
         }
     }
 
+    /// Enables sharing, prompting HealthKit for any undecided read types.
+    ///
+    /// `expectedGeneration` binds this enable to the revocation generation
+    /// the caller captured before showing its own consent dialog: if a
+    /// `disable()` landed while consent was on screen, the enable is
+    /// cancelled instead of capturing the post-revocation generation and
+    /// turning the switch back on. Callers that show consent should pass
+    /// `HealthAuthorization.generation` captured before the dialog.
     @MainActor
-    static func enable(isCurrent: @escaping @MainActor @Sendable () -> Bool = { true }) async throws {
+    static func enable(
+        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
+        expectedGeneration: UInt64? = nil) async throws
+    {
         guard self.isAvailable else {
             throw NSError(domain: "Health", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "HEALTH_UNAVAILABLE: Health data is unavailable on this device.",
@@ -237,6 +351,9 @@ enum HealthAuthorization {
         }
         guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
         let generation = self.coordinator.beginEnable()
+        if let expectedGeneration, expectedGeneration != generation {
+            throw CancellationError()
+        }
         // Already on with the current scope: nothing to ask HealthKit. The
         // generation check still applies so a disable racing this call wins.
         if self.isEnabled, self.storedScopeVersion >= self.currentScopeVersion {
@@ -260,14 +377,20 @@ enum HealthAuthorization {
         } catch {
             throw HealthSummaryService.mappedHealthError(error)
         }
-        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+        // A disable() during the status check must stop this enable here:
+        // it was not a prompt waiter yet, so nothing cancelled it, and
+        // joining the prompt now would pop it after revocation. The
+        // coordinator repeats this check atomically when joining.
+        guard !Task.isCancelled, isCurrent(), self.coordinator.generation == generation else {
+            throw CancellationError()
+        }
         if status == .unnecessary {
             guard self.coordinator.commit(generation: generation, write: self.writeEnabled) else {
                 throw CancellationError()
             }
             return
         }
-        let granted = try await self.coordinator.awaitPrompt()
+        let granted = try await self.coordinator.awaitPrompt(generation: generation)
         guard granted else {
             if Task.isCancelled || !isCurrent() || self.coordinator.generation != generation {
                 throw CancellationError()
@@ -291,12 +414,133 @@ enum HealthAuthorization {
     }
 
     /// Callable from any thread (settings UI, web bridge, revocation paths):
-    /// bumps the generation and cancels in-flight enable waiters so a prompt
-    /// returning afterwards cannot turn the switch back on.
+    /// bumps the generation, cancels in-flight enable waiters so a prompt
+    /// returning afterwards cannot turn the switch back on, and cancels any
+    /// summary queries still running under the revoked consent so HealthKit
+    /// work actually stops instead of merely discarding its result.
     static func disable() {
         self.coordinator.disable {
             UserDefaults.standard.removeObject(forKey: self.enabledKey)
         }
+        HealthSummaryService.cancelInFlightSummaries()
+    }
+
+    // MARK: - Scope migration
+
+    /// Scope version for which an automatic migration prompt was already
+    /// shown (and declined or failed), so foregrounding does not nag. A
+    /// manual toggle still re-asks through `enable()`.
+    static let scopeMigrationPromptedVersionKey = "health.summary.scopeMigrationPromptedVersion"
+
+    /// The switch is on but was enabled under an older read scope, so newer
+    /// types have never been asked about.
+    static var needsScopeMigration: Bool {
+        self.isEnabled && self.storedScopeVersion < self.currentScopeVersion
+    }
+
+    /// Main-actor confined: `migrateScopeIfNeeded` is the only accessor and
+    /// its check-and-set runs synchronously before any await, so concurrent
+    /// foreground triggers (bridge + settings screen) cannot both prompt.
+    @MainActor private static var migrationInFlight = false
+
+    /// Decision for one automatic migration attempt, split out as pure
+    /// logic so the no-nag / no-surprise-prompt rules are testable without
+    /// HealthKit.
+    enum ScopeMigrationDecision: Equatable {
+        /// Nothing to do: switch off, scope current, or a prompt for this
+        /// scope version was already shown automatically.
+        case skip
+        /// Every type is already decided; advance the stored version
+        /// silently through `enable()` without any dialog.
+        case advanceSilently
+        /// New types are undecided: show the app consent disclosure first,
+        /// then the HealthKit prompt for just those types.
+        case promptWithConsent
+    }
+
+    static func scopeMigrationDecision(
+        isEnabled: Bool,
+        storedScopeVersion: Int,
+        promptedScopeVersion: Int,
+        requestStatus: HKAuthorizationRequestStatus?) -> ScopeMigrationDecision
+    {
+        guard isEnabled, storedScopeVersion < self.currentScopeVersion,
+              let requestStatus
+        else { return .skip }
+        switch requestStatus {
+        case .unnecessary:
+            return .advanceSilently
+        case .shouldRequest:
+            return promptedScopeVersion >= self.currentScopeVersion ? .skip : .promptWithConsent
+        default:
+            return .skip
+        }
+    }
+
+    /// Automatic scope migration for users who enabled under an older read
+    /// scope. Call when the app foregrounds (or a settings surface appears)
+    /// while the switch is on; it does nothing unless new types are
+    /// undecided, and then only after `confirm` shows the current consent
+    /// disclosure. Declining consent, or a failed prompt, is remembered for
+    /// this scope version so the next foreground does not ask again; the
+    /// user can still migrate by toggling the switch. Cancellation (the
+    /// surface went away, or the switch was turned off meanwhile) is not
+    /// remembered, so a later foreground can retry.
+    ///
+    /// `confirm` returning false must mean the user declined; callers that
+    /// cannot present right now should not call this at all, or the attempt
+    /// would be recorded as a decline.
+    @MainActor
+    static func migrateScopeIfNeeded(confirm: @MainActor () async -> Bool) async {
+        guard self.needsScopeMigration, !self.migrationInFlight else { return }
+        self.migrationInFlight = true
+        defer { self.migrationInFlight = false }
+
+        // Bind to the generation at attempt start: turning the switch off
+        // while consent or the HealthKit prompt is up cancels the migration
+        // instead of letting it re-enable sharing.
+        let generation = self.generation
+        let status = try? await HKHealthStore().getRequestStatusForAuthorization(
+            toShare: [],
+            read: self.readTypes)
+        guard !Task.isCancelled, self.generation == generation else { return }
+        let decision = self.scopeMigrationDecision(
+            isEnabled: self.isEnabled,
+            storedScopeVersion: self.storedScopeVersion,
+            promptedScopeVersion: UserDefaults.standard.integer(
+                forKey: self.scopeMigrationPromptedVersionKey),
+            requestStatus: status)
+        switch decision {
+        case .skip:
+            return
+        case .advanceSilently:
+            // No dialog: every type is decided, `enable()` just records the
+            // current scope version.
+            try? await self.enable(expectedGeneration: generation)
+        case .promptWithConsent:
+            guard await confirm() else {
+                if !Task.isCancelled, self.generation == generation {
+                    self.markScopeMigrationPrompted()
+                }
+                return
+            }
+            guard !Task.isCancelled, self.generation == generation else { return }
+            do {
+                try await self.enable(expectedGeneration: generation)
+            } catch is CancellationError {
+                return
+            } catch {
+                // Prompt failed or was not granted: do not re-ask on every
+                // foreground. The switch stays on under the old scope.
+                self.markScopeMigrationPrompted()
+            }
+        }
+    }
+
+    private static func markScopeMigrationPrompted() {
+        UserDefaults.standard.set(
+            self.currentScopeVersion,
+            forKey: self.scopeMigrationPromptedVersionKey)
     }
 }
 
@@ -304,50 +548,148 @@ protocol HealthSummaryServicing: Sendable {
     func summary(params: OpenClawHealthSummaryParams) async throws -> OpenClawHealthSummaryPayload
 }
 
+/// Coalesces same-period summary queries, keyed by revocation generation.
+///
+/// A request only joins an in-flight query set started under its own
+/// generation: after a revoke-and-re-enable, the new request must not join
+/// the old task (which is being cancelled and would hand it
+/// `HEALTH_DISABLED`); it supersedes it and starts a fresh query set. The
+/// storage is lock-based rather than actor state so `disable()` — callable
+/// from any thread, with no reference to the service instance — can cancel
+/// the underlying query tasks synchronously at revocation time. Cancelling
+/// the task cancels the HealthKit descriptor queries it is awaiting and
+/// stops it issuing further ones, instead of letting queries run to
+/// completion and merely discarding the result.
+final class HealthSummaryCoalescer<Value: Sendable>: @unchecked Sendable {
+    struct Acquisition {
+        var task: Task<Value, any Error>
+        var token: UUID
+        /// True when this caller created the task and owns clearing the
+        /// slot; joiners leave clearing to the owner (or to revocation).
+        var isOwner: Bool
+    }
+
+    private let lock = NSLock()
+    private var inFlight: [
+        OpenClawHealthSummaryPeriod: (token: UUID, generation: UInt64, task: Task<Value, any Error>)
+    ] = [:]
+
+    /// Joins the in-flight task for `period` when it belongs to
+    /// `generation`, otherwise starts a new one via `start` (cancelling a
+    /// superseded older-generation task). Returns nil without touching the
+    /// slot when `generation` is no longer current — a caller that began
+    /// before a revocation must neither join a post-re-enable task nor
+    /// cancel it. `isGenerationCurrent` is evaluated under the slot lock;
+    /// revocation bumps the generation before cancelling slots, so a task
+    /// created here is either seen by that cancellation or never created.
+    func acquire(
+        period: OpenClawHealthSummaryPeriod,
+        generation: UInt64,
+        isGenerationCurrent: @Sendable () -> Bool,
+        start: @Sendable () -> Task<Value, any Error>) -> Acquisition?
+    {
+        var superseded: Task<Value, any Error>?
+        let acquisition: Acquisition? = self.lock.withLock {
+            guard isGenerationCurrent() else { return nil }
+            if let existing = self.inFlight[period], existing.generation == generation {
+                return Acquisition(task: existing.task, token: existing.token, isOwner: false)
+            }
+            superseded = self.inFlight[period]?.task
+            let token = UUID()
+            let task = start()
+            self.inFlight[period] = (token, generation, task)
+            return Acquisition(task: task, token: token, isOwner: true)
+        }
+        superseded?.cancel()
+        return acquisition
+    }
+
+    /// Clears the slot if it still holds `token` (a superseding or revoked
+    /// slot belongs to someone else now).
+    func finish(period: OpenClawHealthSummaryPeriod, token: UUID) {
+        self.lock.withLock {
+            if self.inFlight[period]?.token == token {
+                self.inFlight[period] = nil
+            }
+        }
+    }
+
+    /// Revocation: cancel every in-flight query task and clear all slots,
+    /// so no query keeps running under withdrawn consent and the next
+    /// request (after a re-enable) starts fresh.
+    func cancelAll() {
+        let tasks = self.lock.withLock { () -> [Task<Value, any Error>] in
+            let tasks = self.inFlight.values.map(\.task)
+            self.inFlight.removeAll()
+            return tasks
+        }
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
+    /// In-flight periods; exposed for tests.
+    var inFlightPeriods: Set<OpenClawHealthSummaryPeriod> {
+        self.lock.withLock { Set(self.inFlight.keys) }
+    }
+}
+
 actor HealthSummaryService: HealthSummaryServicing {
     private let healthStore = HKHealthStore()
-    /// Same-period summaries coalesce onto one query set. Joiners still apply
-    /// their own revocation check before receiving the shared result.
-    private var inFlight: [
-        OpenClawHealthSummaryPeriod: (token: UUID, task: Task<OpenClawHealthSummaryPayload, any Error>)
-    ] = [:]
+    /// Shared across instances so `HealthAuthorization.disable()` can cancel
+    /// in-flight queries without holding a service reference. Same-period,
+    /// same-generation summaries coalesce onto one query set; joiners still
+    /// apply their own revocation check before receiving the shared result.
+    private static let coalescer = HealthSummaryCoalescer<OpenClawHealthSummaryPayload>()
+
+    /// Called by `HealthAuthorization.disable()`: stops the HealthKit
+    /// queries themselves, not just delivery of their results.
+    static func cancelInFlightSummaries() {
+        self.coalescer.cancelAll()
+    }
 
     func summary(params: OpenClawHealthSummaryParams) async throws -> OpenClawHealthSummaryPayload {
         let generation = HealthAuthorization.generation
         guard HealthAuthorization.isEnabled else {
             throw Self.disabledError()
         }
-        if let existing = self.inFlight[params.period] {
-            do {
-                let payload = try await existing.task.value
-                try Self.checkStillEnabled(generation: generation)
-                guard !Task.isCancelled else { throw CancellationError() }
-                return payload
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                throw Self.mappedHealthError(error)
-            }
+        guard let acquisition = Self.coalescer.acquire(
+            period: params.period,
+            generation: generation,
+            isGenerationCurrent: {
+                HealthAuthorization.isEnabled && HealthAuthorization.generation == generation
+            },
+            start: {
+                Task { try await self.summaryImpl(params: params, generation: generation) }
+            })
+        else {
+            // Revoked (and possibly re-enabled) between the check above and
+            // acquiring a slot: this request belongs to the old consent.
+            throw Self.disabledError()
         }
-        let task = Task { try await self.summaryImpl(params: params, generation: generation) }
-        let token = UUID()
-        self.inFlight[params.period] = (token, task)
         do {
-            let payload = try await task.value
-            if self.inFlight[params.period]?.token == token {
-                self.inFlight[params.period] = nil
+            let payload = try await acquisition.task.value
+            if acquisition.isOwner {
+                Self.coalescer.finish(period: params.period, token: acquisition.token)
             }
             try Self.checkStillEnabled(generation: generation)
             guard !Task.isCancelled else { throw CancellationError() }
             return payload
         } catch is CancellationError {
-            if self.inFlight[params.period]?.token == token {
-                self.inFlight[params.period] = nil
+            if acquisition.isOwner {
+                Self.coalescer.finish(period: params.period, token: acquisition.token)
+            }
+            // Cancellation caused by revocation (disable() cancels the query
+            // task) is reported as HEALTH_DISABLED, matching the previous
+            // discard-the-result behavior; a caller's own cancellation
+            // stays a CancellationError.
+            if HealthAuthorization.generation != generation || !HealthAuthorization.isEnabled {
+                throw Self.disabledError()
             }
             throw CancellationError()
         } catch {
-            if self.inFlight[params.period]?.token == token {
-                self.inFlight[params.period] = nil
+            if acquisition.isOwner {
+                Self.coalescer.finish(period: params.period, token: acquisition.token)
             }
             throw Self.mappedHealthError(error)
         }
@@ -364,6 +706,7 @@ actor HealthSummaryService: HealthSummaryServicing {
     /// revoking and re-enabling) while queries were running discards the
     /// result instead of returning data gathered under the old consent.
     static func checkStillEnabled(generation: UInt64) throws {
+        guard !Task.isCancelled else { throw CancellationError() }
         guard HealthAuthorization.isEnabled, HealthAuthorization.generation == generation else {
             throw Self.disabledError()
         }
@@ -478,20 +821,25 @@ actor HealthSummaryService: HealthSummaryServicing {
                 calendar: calendar)
         }
 
+        // Stop issuing further queries promptly if consent was revoked (or
+        // this task cancelled) while earlier queries were running; the
+        // descriptor queries themselves are cancelled with the task, and
+        // these checks cover a query that returns despite cancellation.
+        try Self.checkStillEnabled(generation: generation)
         // Sleep is queried once, widened 18 hours before the period so the
         // night that woke on the first day is whole, and shared by the period
         // total, the stage breakdown, and every daily point.
         let sleepRange = DateInterval(
             start: range.start.addingTimeInterval(-18 * 60 * 60),
             end: range.end)
-        let stages = try await self.degradedValue {
+        let sleep = try await self.degradedValue {
             try await self.sleepStages(in: sleepRange)
         }
-        let sleepByDay = stages.map {
-            Self.sleepDurationByWakeDay(stages: $0, days: dayStarts, calendar: calendar)
+        let sleepByDay = sleep.map {
+            Self.sleepDurationByWakeDay(stages: $0.stages, days: dayStarts, calendar: calendar)
         } ?? [:]
-        let sleepStageMinutes = stages.flatMap {
-            Self.sleepStageMinutes(stages: $0, days: dayStarts, calendar: calendar)
+        let sleepStageMinutes = sleep.flatMap {
+            Self.sleepStageMinutes(stages: $0.stages, days: dayStarts, calendar: calendar)
         }
         let sleepDuration: TimeInterval? = sleepByDay.isEmpty
             ? nil
@@ -538,6 +886,7 @@ actor HealthSummaryService: HealthSummaryServicing {
             }
             hrv = try await self.degradedValue { try await self.hrv(in: range) }
         }
+        try Self.checkStillEnabled(generation: generation)
         let oxygenSaturation = try await self.degradedValue {
             try await self.oxygenSaturation(in: range)
         }
@@ -566,7 +915,9 @@ actor HealthSummaryService: HealthSummaryServicing {
             sleepStageMinutes: sleepStageMinutes,
             heartRateZoneMinutes: heartRateZones?.minutes,
             heartRateZoneAnchorSource: heartRateZones?.anchorSource,
-            daily: daily)
+            daily: daily,
+            sleepSamplesTruncated: sleep?.truncated,
+            heartRateSamplesTruncated: heartRateZones?.truncated)
     }
 
     /// today = today-to-now; week = the last 7 calendar days including today;
@@ -915,11 +1266,13 @@ actor HealthSummaryService: HealthSummaryServicing {
                 }
                 allocationEnd = min(inferredEnd, range.end)
             } else {
-                var end = min(sample.end, range.end)
-                if let next = nextDistinctStart[index], next > allocationStart {
-                    end = min(end, next)
-                }
-                allocationEnd = end
+                // A sample with an explicit duration keeps that duration:
+                // the next sample does not truncate it. Samples starting
+                // inside this span are merged by the cursor instead — an
+                // instantaneous one is skipped above, a later duration
+                // sample only counts from where this span ends — so
+                // overlapping sources still never double count.
+                allocationEnd = min(sample.end, range.end)
             }
             guard allocationEnd > allocationStart else { continue }
             let zone: String
@@ -948,6 +1301,15 @@ actor HealthSummaryService: HealthSummaryServicing {
         // HealthKit stores SpO2 in percent units as a 0–1 fraction.
         let percent = fraction * 100
         return ((percent * 10).rounded()) / 10
+    }
+
+    /// Applies a newest-first sample cap, reporting whether anything was
+    /// actually dropped. Callers fetch `limit + 1` samples so an exactly-at-
+    /// cap result is not misreported as truncated; truncation is surfaced
+    /// in the payload instead of silently understating the period.
+    static func cappedSamples<T>(_ samples: [T], limit: Int) -> (samples: [T], truncated: Bool) {
+        guard samples.count > limit else { return (samples, false) }
+        return (Array(samples.prefix(limit)), true)
     }
 
     private func stepCount(in range: DateInterval) async throws -> Int? {
@@ -1029,28 +1391,35 @@ actor HealthSummaryService: HealthSummaryServicing {
     /// "asleepREM") to merged intervals inside the range. Overlapping writes of the
     /// same stage merge; stages can still overlap each other. Unknown stages
     /// are skipped. Newest-first with a cap so a month of stage fragments
-    /// cannot load unboundedly; the cap keeps the most recent data.
-    private func sleepStages(in range: DateInterval) async throws -> [String: [DateInterval]]? {
+    /// cannot load unboundedly; the cap keeps the most recent data and
+    /// `truncated` says whether older samples were dropped, so the payload
+    /// never understates sleep silently.
+    private func sleepStages(
+        in range: DateInterval) async throws -> (stages: [String: [DateInterval]], truncated: Bool)
+    {
         let predicate = HKQuery.predicateForSamples(
             withStart: range.start,
             end: range.end,
             options: [])
+        let limit = 20_000
         let descriptor = HKSampleQueryDescriptor(
             predicates: [.categorySample(type: HKCategoryType(.sleepAnalysis), predicate: predicate)],
             sortDescriptors: [SortDescriptor(\HKCategorySample.startDate, order: .reverse)],
-            limit: 20_000)
-        let samples = try await descriptor.result(for: self.healthStore)
+            limit: limit + 1)
+        let fetched = try await descriptor.result(for: self.healthStore)
+        let capped = Self.cappedSamples(fetched, limit: limit)
         var stages: [String: [DateInterval]] = [:]
-        for sample in samples {
+        for sample in capped.samples {
             guard let value = HKCategoryValueSleepAnalysis(rawValue: sample.value),
                   let key = Self.sleepStageKey(for: value)
             else { continue }
             let interval = DateInterval(start: sample.startDate, end: sample.endDate)
             stages[key, default: []].append(interval)
         }
-        return stages.mapValues { intervals in
+        let merged = stages.mapValues { intervals in
             Self.mergedIntervals(intervals: intervals, clippedTo: range)
         }
+        return (merged, capped.truncated)
     }
 
     /// Heart-rate zones anchored to the measured resting heart rate: rest ≤ resting+15,
@@ -1063,12 +1432,14 @@ actor HealthSummaryService: HealthSummaryServicing {
     /// `HKStatisticsCollectionQuery`: bucket averages would blur samples
     /// across zone thresholds, while the cap (far above a month of background
     /// readings plus workouts) only bites in pathological multi-source data,
-    /// where it keeps the most recent samples.
+    /// where it keeps the most recent samples and `truncated` reports that
+    /// older samples were dropped instead of understating zones silently.
     private func heartRateZoneMinutes(
         in range: DateInterval,
         restingHeartRate: Double?) async throws -> (
             minutes: [String: Int],
-            anchorSource: OpenClawHealthHeartRateZoneAnchorSource)?
+            anchorSource: OpenClawHealthHeartRateZoneAnchorSource,
+            truncated: Bool)?
     {
         // Today's resting heart rate often has no sample yet in the morning.
         // Fall back to the trailing 7-day average instead of dropping zones
@@ -1097,11 +1468,14 @@ actor HealthSummaryService: HealthSummaryServicing {
             anchorSource = .recent7Days
         }
         let predicate = Self.quantityPredicate(type: HKQuantityType(.heartRate), range: range)
+        let limit = 100_000
         let descriptor = HKSampleQueryDescriptor(
             predicates: [predicate],
             sortDescriptors: [SortDescriptor(\HKQuantitySample.startDate, order: .reverse)],
-            limit: 100_000)
-        let samples = try await descriptor.result(for: self.healthStore)
+            limit: limit + 1)
+        let fetched = try await descriptor.result(for: self.healthStore)
+        let capped = Self.cappedSamples(fetched, limit: limit)
+        let samples = capped.samples
         guard !samples.isEmpty else { return nil }
         let beatsPerMinute = HKUnit.count().unitDivided(by: .minute())
         let points = samples.map {
@@ -1115,7 +1489,7 @@ actor HealthSummaryService: HealthSummaryServicing {
             restingHeartRate: resting,
             range: range)
         else { return nil }
-        return (zones.mapValues(Self.roundedMinutes), anchorSource)
+        return (zones.mapValues(Self.roundedMinutes), anchorSource, capped.truncated)
     }
 
     private func workouts(in range: DateInterval) async throws -> (count: Int, duration: TimeInterval)? {

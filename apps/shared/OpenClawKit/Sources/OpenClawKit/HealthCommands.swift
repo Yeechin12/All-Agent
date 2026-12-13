@@ -118,6 +118,17 @@ public struct OpenClawHealthSummaryPayload: Codable, Sendable, Equatable {
     /// Where the heart-rate zone anchor came from; nil exactly when
     /// `heartRateZoneMinutes` is nil.
     public var heartRateZoneAnchorSource: OpenClawHealthHeartRateZoneAnchorSource?
+    /// True when the sleep sample cap was hit and older sleep samples in
+    /// the period were dropped, so `sleepDurationMinutes`,
+    /// `sleepStageMinutes`, and daily sleep values may understate the
+    /// period. False when the sleep query ran and nothing was dropped;
+    /// nil when the sleep query itself failed and sleep fields are nil.
+    public var sleepSamplesTruncated: Bool?
+    /// True when the heart-rate sample cap was hit and older heart-rate
+    /// samples in the period were dropped, so `heartRateZoneMinutes` may
+    /// understate the period. False when the heart-rate query ran and
+    /// nothing was dropped; nil when zones are nil.
+    public var heartRateSamplesTruncated: Bool?
     /// Per-day series (stepCount / sleepDurationMinutes / restingHeartRateBpm /
     /// hrvMs) for the requested period. Today returns a single point.
     public var daily: [OpenClawHealthDailyPoint]?
@@ -137,7 +148,9 @@ public struct OpenClawHealthSummaryPayload: Codable, Sendable, Equatable {
         sleepStageMinutes: [String: Int]? = nil,
         heartRateZoneMinutes: [String: Int]? = nil,
         heartRateZoneAnchorSource: OpenClawHealthHeartRateZoneAnchorSource? = nil,
-        daily: [OpenClawHealthDailyPoint]? = nil)
+        daily: [OpenClawHealthDailyPoint]? = nil,
+        sleepSamplesTruncated: Bool? = nil,
+        heartRateSamplesTruncated: Bool? = nil)
     {
         self.period = period
         self.startISO = startISO
@@ -153,6 +166,8 @@ public struct OpenClawHealthSummaryPayload: Codable, Sendable, Equatable {
         self.sleepStageMinutes = sleepStageMinutes
         self.heartRateZoneMinutes = heartRateZoneMinutes
         self.heartRateZoneAnchorSource = heartRateZoneAnchorSource
+        self.sleepSamplesTruncated = sleepSamplesTruncated
+        self.heartRateSamplesTruncated = heartRateSamplesTruncated
         self.daily = daily
     }
 }

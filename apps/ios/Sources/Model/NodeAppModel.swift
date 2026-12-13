@@ -5653,6 +5653,7 @@ extension NodeAppModel {
         self.pendingWatchExecApprovalRecoveryPushes = restorePushes(state.pendingApprovalPushes)
         self.pendingExecApprovalResolvedPushes = restorePushes(state.pendingResolvedPushes)
         var restoredReplyIDs = Set<String>()
+        let restoreNowMs = Int64(Date().timeIntervalSince1970 * 1000)
         self.pendingWatchExecApprovalResolutions = Array((state.pendingResolutions ?? []).filter { event in
             let replyID = event.replyId.trimmingCharacters(in: .whitespacesAndNewlines)
             let approvalID = ExecApprovalIdentifier.exact(event.approvalId)
@@ -5661,7 +5662,16 @@ extension NodeAppModel {
                 approvalID != nil &&
                 gatewayID != nil &&
                 restoredReplyIDs.insert(replyID).inserted
-        }.suffix(32))
+        }.suffix(Self.maxPendingWatchExecApprovalResolutions).map { event in
+            // Stamp undated legacy decisions at first restore (persisted
+            // below) so the pending-queue TTL can eventually age them out
+            // instead of retaining them forever.
+            var event = event
+            if event.sentAtMs == nil {
+                event.sentAtMs = restoreNowMs
+            }
+            return event
+        })
         self.pruneExpiredWatchExecApprovalPrompts()
         // This persisted cache backs the phone inbox too. Restore every supported kind
         // here; Watch publication applies its exec-only filter at the delivery boundary.
@@ -7173,8 +7183,12 @@ extension NodeAppModel {
     /// owner-scoped, enqueued in the persisted pending queue, and flushed
     /// to disk before this returns, so the transport ACK that follows means
     /// the phone has custody even if it is suspended or killed next.
-    /// Throws when custody cannot be taken, so the Watch keeps (and queues)
-    /// its copy instead of treating the decision as delivered.
+    /// Throws when custody cannot be taken. An interactive send surfaces
+    /// the rejection to the Watch as not-sent so it unlocks for retry; a
+    /// queued (transferUserInfo) decision has no reply channel, so the
+    /// rejection also pushes an attempt-scoped reset (plus a snapshot) —
+    /// a snapshot alone merges preserving the Watch's resolving state and
+    /// left the approval buttons frozen forever.
     func admitWatchExecApprovalResolve(_ event: WatchExecApprovalResolveEvent) async throws {
         guard let approvalID = ExecApprovalIdentifier.exact(event.approvalId),
               let routedEvent = self.ownerScopedWatchExecApprovalEvent(
@@ -7183,21 +7197,65 @@ extension NodeAppModel {
         else {
             GatewayDiagnostics.log("watch exec approval resolve rejected: unscoped or invalid approval")
             Task { @MainActor [weak self] in
-                await self?.syncWatchExecApprovalSnapshot(reason: "legacy_watch_reply_rejected")
+                guard let self else { return }
+                await self.publishWatchExecApprovalResolutionReset(event)
+                await self.syncWatchExecApprovalSnapshot(reason: "legacy_watch_reply_rejected")
             }
             throw WatchMessagingError.admissionUnavailable
         }
         guard self.enqueuePendingWatchExecApprovalResolution(routedEvent, synchronize: true) else {
             GatewayDiagnostics.log("watch exec approval resolve rejected: pending queue unavailable")
-            // A queued (transferUserInfo) decision has no reply channel: push
-            // a snapshot so the Watch unfreezes and can retry instead of
-            // holding a decision the phone never took custody of.
             Task { @MainActor [weak self] in
-                await self?.syncWatchExecApprovalSnapshot(reason: "resolve_admission_rejected")
+                guard let self else { return }
+                await self.publishWatchExecApprovalResolutionReset(routedEvent)
+                await self.syncWatchExecApprovalSnapshot(reason: "resolve_admission_rejected")
             }
             throw WatchMessagingError.admissionUnavailable
         }
         self.schedulePendingWatchExecApprovalResolutionFlush()
+    }
+
+    /// Sends the attempt-scoped reset that unfreezes a Watch approval whose
+    /// decision this phone refused or dropped without a terminal outcome.
+    /// With the prompt cached for the same owner, the full prompt (with
+    /// reset ID) re-presents a retryable card; without it, a reset-only
+    /// stub (no allowed decisions, empty command text) carries just the
+    /// approval/attempt identity the Watch needs to unlock its record.
+    private func publishWatchExecApprovalResolutionReset(
+        _ event: WatchExecApprovalResolveEvent) async
+    {
+        guard let approvalID = ExecApprovalIdentifier.exact(event.approvalId),
+              ExactOpaqueIdentifier.exact(event.replyId) != nil
+        else { return }
+        let cachedPrompt = ExecApprovalIdentifier.key(approvalID)
+            .flatMap { self.watchExecApprovalPromptsByID[$0] }
+        let item: OpenClawWatchExecApprovalItem
+        if let cachedPrompt,
+           GatewayStableIdentifier.matches(cachedPrompt.gatewayStableID, event.gatewayStableID)
+        {
+            item = Self.makeWatchExecApprovalItem(from: cachedPrompt)
+        } else {
+            item = OpenClawWatchExecApprovalItem(
+                id: approvalID,
+                gatewayStableID: GatewayStableIdentifier.exact(event.gatewayStableID),
+                commandText: "",
+                allowedDecisions: [])
+        }
+        let message = OpenClawWatchExecApprovalPromptMessage(
+            approval: item,
+            sentAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            resetResolutionAttemptId: event.replyId)
+        do {
+            self.logWatchSendResult(
+                try await self.watchMessagingService.sendExecApprovalPrompt(message),
+                context: "exec_approval_resolution_reset")
+        } catch {
+            GatewayDiagnostics.log(
+                "watch exec approval resolution reset failed id=\(approvalID) "
+                    + "error=\(error.localizedDescription)")
+            self.watchExecApprovalLogger.error(
+                "watch approval resolution reset failed id=\(approvalID, privacy: .public)")
+        }
     }
 
     @discardableResult
@@ -7207,6 +7265,9 @@ extension NodeAppModel {
             event,
             approvalID: approvalID)
         else {
+            // Dropped without custody or a terminal outcome: reset the exact
+            // attempt so the Watch card unfreezes for a manual retry.
+            await self.publishWatchExecApprovalResolutionReset(event)
             await self.syncWatchExecApprovalSnapshot(reason: "legacy_watch_reply_rejected")
             return true
         }
@@ -7241,12 +7302,16 @@ extension NodeAppModel {
                 generation: routeGeneration,
                 stableID: currentGatewayStableID)
             else {
+                // The queued decision is dropped here (flush removes it), so
+                // reset the attempt instead of leaving the Watch frozen.
+                await self.publishWatchExecApprovalResolutionReset(routedEvent)
                 await self.syncWatchExecApprovalSnapshot(reason: "watch_resolve_route_changed")
                 return true
             }
             switch readback {
             case let .loaded(loadedPrompt):
                 guard self.isWatchExecApprovalPromptCurrent(loadedPrompt) else {
+                    await self.publishWatchExecApprovalResolutionReset(routedEvent)
                     await self.syncWatchExecApprovalSnapshot(reason: "watch_resolve_owner_changed")
                     return true
                 }
@@ -7384,6 +7449,57 @@ extension NodeAppModel {
         return routedEvent
     }
 
+    /// Cross-gateway decisions are retained until their gateway is current
+    /// again, but not forever: an approval that old is expired or resolved
+    /// elsewhere, and retaining it indefinitely let 32 stale decisions fill
+    /// the queue and refuse every new one. 24 hours matches the Watch
+    /// terminal-tombstone lifetime; there is no phone-side approval TTL
+    /// constant (expiry arrives per prompt as `expiresAtMs`).
+    // Computed: this section lives in an extension, which cannot hold
+    // static stored properties.
+    static var pendingWatchExecApprovalResolutionTTLMs: Int64 { 24 * 60 * 60 * 1000 }
+    static var maxPendingWatchExecApprovalResolutions: Int { 32 }
+
+    /// Pure partition so expiry is testable without a clock: an event is
+    /// expired when its stamped send time is older than the TTL. Undated
+    /// events are retained (admission and restore stamp them, so undated
+    /// only means a legacy record whose age cannot be proven here).
+    static func partitionPendingWatchExecApprovalResolutions(
+        _ events: [WatchExecApprovalResolveEvent],
+        nowMs: Int64) -> (retained: [WatchExecApprovalResolveEvent], expired: [WatchExecApprovalResolveEvent])
+    {
+        var retained: [WatchExecApprovalResolveEvent] = []
+        var expired: [WatchExecApprovalResolveEvent] = []
+        for event in events {
+            if let sentAtMs = event.sentAtMs,
+               nowMs - sentAtMs > self.pendingWatchExecApprovalResolutionTTLMs
+            {
+                expired.append(event)
+            } else {
+                retained.append(event)
+            }
+        }
+        return (retained, expired)
+    }
+
+    /// Drops expired queued decisions, persists the smaller queue, and
+    /// resets each expired attempt on the Watch so its card unfreezes
+    /// instead of holding a decision that will never be delivered.
+    private func pruneExpiredPendingWatchExecApprovalResolutions() async {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let partition = Self.partitionPendingWatchExecApprovalResolutions(
+            self.pendingWatchExecApprovalResolutions,
+            nowMs: nowMs)
+        guard !partition.expired.isEmpty else { return }
+        self.pendingWatchExecApprovalResolutions = partition.retained
+        self.persistWatchExecApprovalBridgeState()
+        GatewayDiagnostics.log(
+            "watch exec approval pending queue expired \(partition.expired.count) stale decision(s)")
+        for event in partition.expired {
+            await self.publishWatchExecApprovalResolutionReset(event)
+        }
+    }
+
     /// Returns true only when the event is in the persisted pending queue
     /// (newly enqueued or already present as the same replyId).
     @discardableResult
@@ -7392,6 +7508,25 @@ extension NodeAppModel {
         synchronize: Bool = false) -> Bool
     {
         guard let replyID = ExactOpaqueIdentifier.key(event.replyId) else { return false }
+        // Clean expired entries before the capacity check so a queue full of
+        // stale cross-gateway decisions cannot refuse a fresh one. The
+        // resets for pruned attempts are published off this synchronous
+        // admission path; the pruned queue is persisted with the admission
+        // write below (or immediately when admission then fails).
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let partition = Self.partitionPendingWatchExecApprovalResolutions(
+            self.pendingWatchExecApprovalResolutions,
+            nowMs: nowMs)
+        if !partition.expired.isEmpty {
+            self.pendingWatchExecApprovalResolutions = partition.retained
+            let expired = partition.expired
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for expiredEvent in expired {
+                    await self.publishWatchExecApprovalResolutionReset(expiredEvent)
+                }
+            }
+        }
         if self.pendingWatchExecApprovalResolutions.contains(where: {
             ExactOpaqueIdentifier.key($0.replyId) == replyID
         }) {
@@ -7400,10 +7535,19 @@ extension NodeAppModel {
         // transferUserInfo is durable only until delivery. Retain the delivered action until
         // startup restores a route, while bounding malformed or replayed Watch traffic.
         // A full queue refuses admission instead of silently evicting the
-        // oldest undelivered decision; the Watch then retains its copy.
-        guard self.pendingWatchExecApprovalResolutions.count < 32 else {
+        // oldest undelivered decision; the Watch is reset so it can retry.
+        guard self.pendingWatchExecApprovalResolutions.count
+            < Self.maxPendingWatchExecApprovalResolutions
+        else {
             GatewayDiagnostics.log("watch exec approval pending queue full; refusing admission")
+            self.persistWatchExecApprovalBridgeState()
             return false
+        }
+        var event = event
+        if event.sentAtMs == nil {
+            // Stamp receipt time so the TTL can age this decision out even
+            // when the sending Watch build omitted sentAtMs.
+            event.sentAtMs = nowMs
         }
         self.pendingWatchExecApprovalResolutions.append(event)
         guard self.persistWatchExecApprovalBridgeState(synchronize: synchronize) else {
@@ -7431,6 +7575,10 @@ extension NodeAppModel {
         else { return }
         self.pendingWatchExecApprovalResolutionFlushInFlight = true
         defer { self.pendingWatchExecApprovalResolutionFlushInFlight = false }
+        // Expire stale decisions first, even with no current gateway, so
+        // cross-gateway entries cannot accumulate until the queue is full.
+        await self.pruneExpiredPendingWatchExecApprovalResolutions()
+        guard !self.pendingWatchExecApprovalResolutions.isEmpty else { return }
         await self.hydrateWatchExecApprovalCacheIfNeeded(reason: "queued_watch_resolve")
         guard let currentGatewayStableID = currentExecApprovalGatewayStableID() else { return }
         let pending = self.pendingWatchExecApprovalResolutions

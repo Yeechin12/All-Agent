@@ -9,8 +9,8 @@ title: "HealthKit summaries"
 
 # HealthKit summaries
 
-OpenClaw can request a read-only health summary for today, the current week,
-or the current month from a connected iPhone or iPad node. The device computes
+OpenClaw can request a read-only health summary for today, the last 7 days,
+or the last 30 days from a connected iPhone or iPad node. The device computes
 the aggregate on-device and returns steps, sleep duration and stages, average
 resting heart rate, HRV, blood oxygen, heart-rate zones, workout
 count/duration, and a per-day trend series. Individual HealthKit samples,
@@ -84,10 +84,12 @@ openclaw nodes describe --node "<iOS device name>"
 
 The `period` parameter accepts `today`, `week`, or `month` and defaults to
 `today` when omitted. `today` covers local midnight through the request time;
-`week` and `month` cover the current calendar week/month up to the request
-time, using the iOS device's current calendar and time zone. The `daily`
-series returns one point per day in the period (a single point for `today`),
-so a month request returns up to roughly 30 days of day-by-day aggregates.
+`week` covers the last 7 calendar days including today, and `month` covers
+the last 30 calendar days including today — rolling windows ending at the
+request time, not the current calendar week or month to date — using the
+iOS device's current calendar and time zone. The `daily` series returns one
+point per day in the period (a single point for `today`), so a `month`
+request returns 30 day-by-day aggregates.
 
 ```bash
 openclaw nodes invoke \
@@ -117,10 +119,10 @@ The summary payload contains:
 | `endISO`                    | Request time, encoded as an ISO instant                        |
 | `timeZoneIdentifier`        | iOS device time-zone identifier                                |
 | `stepCount`                 | Rounded cumulative steps                                       |
-| `sleepDurationMinutes`      | Deduplicated asleep time (awake segments subtracted), clipped to the period |
+| `sleepDurationMinutes`      | Net asleep time (awake segments subtracted, overlapping sources merged), attributed to the day the sleeper woke up |
 | `restingHeartRateBpm`       | Average resting heart rate                                     |
-| `workoutCount`              | Workouts that started in the period                            |
-| `workoutDurationMinutes`    | Total duration of those workouts                               |
+| `workoutCount`              | Merged workout sessions overlapping the period (the same workout recorded by watch and phone counts once) |
+| `workoutDurationMinutes`    | Total merged duration of those sessions, clipped to the period |
 | `hrvMs`                     | Average HRV (SDNN), milliseconds                               |
 | `oxygenSaturationPercent`   | Average blood oxygen (SpO2), percent 0-100                     |
 | `sleepStageMinutes`         | Minutes per stage: `inBed`, `asleep`, `awake`, `asleepCore`, `asleepDeep`, `asleepREM` |
@@ -130,7 +132,12 @@ The summary payload contains:
 
 Metric fields are optional and are omitted when HealthKit returns no readable
 value. Sleep stages and overlapping sources are merged before duration is
-calculated, so the same minute is not counted twice.
+calculated, so the same minute is not counted twice. A night's sleep belongs
+entirely to the day the sleeper woke up, so a `today` summary includes last
+night's sleep even though most of it happened before midnight, and the
+`daily` sleep points follow the same wake-day attribution. Workouts are
+merged the same way: overlapping recordings of one session count once, with
+duration clipped to the period.
 
 ## Privacy behavior
 
@@ -140,16 +147,21 @@ calculated, so the same minute is not counted twice.
   in chat history. A direct CLI invocation returns it to the CLI operator.
 - OpenClaw requests read access only. It cannot add or modify Health data.
 - OpenClaw reads HealthKit only when `health.summary` is invoked. There is no
-  background health ingestion.
+  background health ingestion. Note that an agent can invoke it on its own
+  schedule (for example a daily morning briefing) without asking each time,
+  as long as both gates above stay enabled; the aggregate then reaches the
+  configured AI provider like any other agent-requested summary.
 - HealthKit deliberately does not reveal whether read access was denied. A
   missing metric can mean denied access, no matching samples, or an unavailable
   data type. OpenClaw cannot distinguish those cases.
 - The summary is for personal health and fitness context, not diagnosis or
   medical advice.
 
-To stop sharing, turn off **Health summaries** in the same place.
-The iOS device then removes the Health capability and `health.summary` command from its node
-surface. You can also remove `health.summary` from
+To stop sharing, turn off **Health summaries** in the same place. Revoking
+takes effect immediately: scheduled or in-flight agent requests stop
+returning data (a summary already being computed is discarded), and the iOS
+device removes the Health capability and `health.summary` command from its
+node surface. You can also remove `health.summary` from
 `gateway.nodes.commands.allow` to close the Gateway side of the gate.
 
 ## Troubleshooting
@@ -165,7 +177,7 @@ Run `openclaw nodes pending` and approve any capability update, then inspect
 Add `health.summary` to `gateway.nodes.commands.allow`. Also check that
 `gateway.nodes.commands.deny` does not contain it; the deny list wins.
 
-### `HEALTH_ACCESS_DISABLED`
+### `HEALTH_DISABLED`
 
 The app-side sharing switch is off. Turn on **Health summaries** under
 **Settings** -> **Device** (or **Device Settings** in the native fallback) on
@@ -179,8 +191,9 @@ as proof that access was denied: HealthKit intentionally hides that distinction.
 
 ### Older ranges
 
-Only the current day, week, and month are supported. Arbitrary historical
-ranges are not; `week`/`month` always end at the request time.
+Only `today`, the last 7 days (`week`), and the last 30 days (`month`) are
+supported. Arbitrary historical ranges are not; every period ends at the
+request time.
 
 ## Related
 

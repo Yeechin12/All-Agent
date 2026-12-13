@@ -19,13 +19,15 @@ import { SCREEN_CAPTURE_TOOL_DESCRIPTOR } from "./src/capture-tool-descriptor.js
  * The agent loop orchestrates: screen_capture tool -> model sees the screen
  * as an image -> model calls tap/swipe/setText/clickText -> capture again. The
  * dedicated screen_capture tool returns a real image content block plus the
- * image/screen size and coordinate scale. Touch actions are sensitive:
- * every tap/swipe/setText requires an explicit per-action operator approval
- * before it reaches the phone, and fails closed when no approval channel is
- * available. Approvals are allow-once only; there is no standing grant for
- * screen actions, because each action targets different coordinates/text.
- * Actions may carry expectedPackage (from the capture payload); the phone
- * refuses with TARGET_STALE when the foreground app has changed.
+ * image/screen size and coordinate scale. Screen actions are sensitive:
+ * every capture and touch action requires an explicit per-action operator
+ * approval before it reaches the phone, and fails closed when no approval
+ * channel is available. Approvals are allow-once only; there is no standing
+ * grant for screen actions, because each action targets a different screen,
+ * coordinates, or text. Coordinate/text actions must carry expectedPackage
+ * (from the capture payload); without it they are refused before approval,
+ * and the phone refuses with TARGET_STALE when the foreground app has
+ * changed. Back/Home are exempt: they do not target the foreground app.
  */
 
 type ActionCommand =
@@ -46,7 +48,22 @@ function readCoordinate(params: Record<string, unknown>, key: string): string {
   return typeof value === "number" && Number.isFinite(value) ? String(value) : "?";
 }
 
+function readDurationMs(
+  params: Record<string, unknown>,
+  fallbackMs: number,
+  minMs: number,
+): number {
+  // Mirror the phone-side clamp so the prompt shows the executed duration.
+  const value = params.durationMs;
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(5000, Math.max(minMs, Math.trunc(value)))
+    : fallbackMs;
+}
+
 function describeAction(command: string, params: unknown): string {
+  if (command === "mobile.screen.capture") {
+    return "Capture a screenshot of the current screen";
+  }
   const record = isRecord(params) ? params : {};
   let action: string;
   switch (command as ActionCommand) {
@@ -54,26 +71,39 @@ function describeAction(command: string, params: unknown): string {
       action = `Tap at (${readCoordinate(record, "x")}, ${readCoordinate(record, "y")})`;
       break;
     case "mobile.ui.longPress":
-      action = `Long-press at (${readCoordinate(record, "x")}, ${readCoordinate(record, "y")})`;
+      action =
+        `Long-press at (${readCoordinate(record, "x")}, ${readCoordinate(record, "y")}) ` +
+        `for ${readDurationMs(record, 600, 100)} ms`;
       break;
     case "mobile.ui.swipe":
       action =
         `Swipe from (${readCoordinate(record, "x1")}, ${readCoordinate(record, "y1")}) ` +
-        `to (${readCoordinate(record, "x2")}, ${readCoordinate(record, "y2")})`;
+        `to (${readCoordinate(record, "x2")}, ${readCoordinate(record, "y2")}) ` +
+        `over ${readDurationMs(record, 300, 50)} ms`;
       break;
     case "mobile.ui.setText": {
       const text = typeof record.text === "string" ? record.text : "";
       if (text === "") {
         action = "Clear the focused text field";
       } else {
-        const preview = text.length > 80 ? `${text.slice(0, 80)}…` : text;
-        action = `Type text: ${JSON.stringify(preview)}`;
+        if (text.length > 600) {
+          // Show enough to verify the payload: head, total length, and tail.
+          // The middle is the only part not shown, and that is stated.
+          action =
+            `Type text (${text.length} characters; first 500 shown, ` +
+            `middle ${text.length - 600} characters not shown, last 100 shown): ` +
+            `${JSON.stringify(text.slice(0, 500))} … ${JSON.stringify(text.slice(-100))}`;
+        } else {
+          action = `Type text (${text.length} characters): ${JSON.stringify(text)}`;
+        }
       }
       break;
     }
     case "mobile.ui.clickText": {
       const text = typeof record.text === "string" ? record.text : "";
-      action = `Click the control labeled ${JSON.stringify(text)}`;
+      action =
+        `Click the visible, enabled control exactly labeled ${JSON.stringify(text)} ` +
+        `(exact text/content-description match only)`;
       break;
     }
     case "mobile.ui.back":
@@ -89,10 +119,39 @@ function describeAction(command: string, params: unknown): string {
     typeof record.expectedPackage === "string" && record.expectedPackage.trim()
       ? record.expectedPackage.trim()
       : undefined;
-  return expected ? `${action} (only if ${expected} is in front)` : action;
+  if (!expected) {
+    return action;
+  }
+  // Home does not check the foreground package on the phone; do not claim
+  // a guard that will not run.
+  return command === "mobile.ui.home"
+    ? `${action} (foreground app is not checked for Home)`
+    : `${action} (only if ${expected} is in front)`;
 }
 
-async function handleTouchAction(ctx: OpenClawPluginNodeInvokePolicyContext) {
+const EXPECTED_PACKAGE_COMMANDS = new Set([
+  "mobile.ui.tap",
+  "mobile.ui.longPress",
+  "mobile.ui.swipe",
+  "mobile.ui.setText",
+  "mobile.ui.clickText",
+]);
+
+async function handleScreenAction(ctx: OpenClawPluginNodeInvokePolicyContext) {
+  if (EXPECTED_PACKAGE_COMMANDS.has(ctx.command)) {
+    const record = isRecord(ctx.params) ? ctx.params : {};
+    const expected =
+      typeof record.expectedPackage === "string" ? record.expectedPackage.trim() : "";
+    if (!expected) {
+      return {
+        ok: false as const,
+        code: "EXPECTED_PACKAGE_REQUIRED",
+        message:
+          `${ctx.command} EXPECTED_PACKAGE_REQUIRED: capture the screen first and pass ` +
+          "expectedPackage from the capture result so the action cannot land in the wrong app",
+      };
+    }
+  }
   const action = describeAction(ctx.command, ctx.params);
   const subject = ctx.node?.displayName ?? ctx.nodeId;
   if (!ctx.approvals) {
@@ -150,7 +209,9 @@ export default definePluginEntry({
       // Full-screen view: same grading as screen.record / camera.snap.
       // Explicit allow only; no defaultPlatforms.
       dangerous: true,
-      handle: async (ctx) => await ctx.invokeNode(),
+      // Per-action approval, same gate as touch actions: an allow-listed
+      // capture command must not let the agent screenshot at will.
+      handle: handleScreenAction,
     });
     api.registerNodeInvokePolicy({
       commands: [
@@ -163,7 +224,7 @@ export default definePluginEntry({
         "mobile.ui.home",
       ],
       dangerous: true,
-      handle: handleTouchAction,
+      handle: handleScreenAction,
     });
   },
 });

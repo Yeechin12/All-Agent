@@ -80,6 +80,16 @@ class NotificationsHandler internal constructor(
       return nodeInvokeError("INVALID_REQUEST", "replyText required for reply action")
     }
 
+    val policy = readPolicy()
+    // Quiet hours bind actions too: what push defers and list hides, an
+    // action with a known key must not open/dismiss/reply early.
+    if (policy.enabled && policy.isWithinQuietHours(nowEpochMs = nowEpochMs())) {
+      return nodeInvokeError(
+        "NOTIFICATIONS_QUIET_HOURS",
+        "notification actions are unavailable during quiet hours",
+      )
+    }
+
     // Policy gate before touching the notification. Reply/dismiss are write
     // actions and require an explicit allowlist entry; blocklist mode is
     // read-only. The listener service re-checks against the live

@@ -58,18 +58,35 @@ Plugin-owned node commands can add a Gateway node-invoke policy. That policy run
 
 ### Screen control (Android, this fork)
 
-The bundled `screen-control` plugin owns five Android node commands:
-`mobile.screen.capture` plus the touch actions `mobile.ui.tap`,
-`mobile.ui.swipe`, `mobile.ui.setText`, and `mobile.ui.clickText`. None of
-them are in the Android platform defaults; all five need an explicit
+The bundled `screen-control` plugin owns eight Android node commands:
+`mobile.screen.capture` plus the actions `mobile.ui.tap`,
+`mobile.ui.longPress`, `mobile.ui.swipe`, `mobile.ui.setText`,
+`mobile.ui.clickText`, `mobile.ui.back`, and `mobile.ui.home`. None of them
+are in the Android platform defaults; all eight need an explicit
 `gateway.nodes.commands.allow` opt-in (see the allow example in
 `DEPLOYMENT.md`), and the phone must also have the in-app accessibility
-switch on with the accessibility service enabled. The four touch actions are
-marked dangerous and additionally require a per-action operator approval
-(allow-once only, fail-closed when no approval channel is available) before
-each tap/swipe/text entry reaches the phone. Capture is not dangerous-classed
-but still needs the allow opt-in; the dedicated `screen_capture` agent tool
-returns the screenshot as an image and goes through the same policy path.
+switch on with the accessibility service enabled. All eight commands are
+dangerous-classed and require a per-action operator approval (allow-once
+only, fail-closed when no approval channel is available) before each
+capture or action reaches the phone; the allow opt-in alone never lets an
+agent screenshot or touch the phone unattended. The dedicated
+`screen_capture` agent tool returns the screenshot as an image and goes
+through the same policy path.
+
+The five targeted actions (`tap`, `longPress`, `swipe`, `setText`,
+`clickText`) must carry `expectedPackage`: the foreground package reported
+by the preceding capture. The phone refuses the action if a different app
+is in the foreground when it executes, so an app switch between capture and
+action cannot redirect the touch. `back` and `home` are exempt because they
+are system navigation, not app-targeted. `clickText` matches the control
+label exactly; a substring such as "Delete" does not match "Delete
+account".
+
+If the plugin is disabled or uninstalled, these commands fail closed: the
+Gateway core rejects them with `PLUGIN_POLICY_MISSING` instead of
+forwarding them to the phone without the approval policy. Leaving the eight
+commands in `gateway.nodes.commands.allow` while the plugin is off is
+therefore safe, but they stay unusable until the plugin is enabled again.
 
 After a node expands its declared commands, capabilities, or permissions,
 reconnect it, inspect `openclaw nodes pending`, and approve the widened surface

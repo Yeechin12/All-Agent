@@ -108,12 +108,22 @@ openclaw nodes status
 }
 ```
 
-注意 allow 只是「允许这类命令被调用」；tap/longPress/swipe/setText/
-clickText/back/home 每次执行前仍会弹逐次审批，截图与触控命令同为
-dangerous 分级（显式 allow 才可用），并靠手机端开关控制。逐次审批与
-dangerous 分级都由 screen-control 插件提供：**禁用或卸载插件后不要保留
-这份 allow 名单**，否则命令可能绕过审批直通手机；停用时请同时从 allow
-里移除这八个命令。
+注意 allow 只是「允许这类命令被调用」，不是放行执行：八个命令同为
+dangerous 分级，**截图（capture）和每个触控动作每次执行前都会弹逐次
+审批**（allow-once，没有审批通道时直接拒绝），agent 不能凭 allow 名单
+无人值守地截图或点手机；手机端「控制其他应用」开关关掉时也全部不可用。
+
+另外 tap/longPress/swipe/setText/clickText 必须带 `expectedPackage`
+（截图结果里报告的前台应用包名）：执行时前台不是这个应用，手机会拒绝，
+防止截图后切了 App 还把点击打到别的界面上。back/home 是系统导航，
+不要求这个参数。clickText 按控件文字**精确匹配**（「删除」不会点中
+「删除账号」）。运维影响：agent 流程必须先截图拿到包名再发动作；
+旧的、不带 `expectedPackage` 的动作调用会被拒绝。
+
+逐次审批由 screen-control 插件提供，但禁用或卸载插件不会绕过审批：
+Gateway 核心对这八个命令 fail-closed，插件不在时直接以
+`PLUGIN_POLICY_MISSING` 拒绝、不会转发到手机。所以停用插件时 allow
+名单留着也安全，只是命令不可用；重新启用插件后恢复逐次审批。
 ## 三、魔改指引
 
 常见定制点与对应位置：

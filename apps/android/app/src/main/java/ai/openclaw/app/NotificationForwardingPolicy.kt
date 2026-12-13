@@ -148,10 +148,16 @@ internal fun NotificationForwardingPolicy.quietHoursEndEpochMs(
   if (!quietHoursEnabled) return null
   val startMinutes = parseLocalHourMinute(quietStart) ?: return null
   val endMinutes = parseLocalHourMinute(quietEnd) ?: return null
-  if (startMinutes == endMinutes) return null // all-day quiet: no end to age from
   val zoned = Instant.ofEpochMilli(epochMs).atZone(zoneId)
   val nowMinutes = zoned.hour * 60 + zoned.minute
   val endToday = zoned.toLocalDate().atTime(endMinutes / 60, endMinutes % 60).atZone(zoneId)
+  if (startMinutes == endMinutes) {
+    // All-day quiet (start == end): the window rolls daily, so a deferred
+    // event ages from the next occurrence of that time instead of never.
+    // Delivery still waits for a policy change; this only bounds ageing.
+    val boundary = endToday.toInstant().toEpochMilli()
+    return if (boundary > epochMs) boundary else endToday.plusDays(1).toInstant().toEpochMilli()
+  }
   return when {
     startMinutes < endMinutes ->
       if (nowMinutes in startMinutes until endMinutes) endToday.toInstant().toEpochMilli() else null

@@ -1,5 +1,6 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">OpenClaw Node</string>
+    <string name="accessibility_screen_control_description">All-Agent-schermbediening: laat de assistent uw scherminhoud bekijken en lezen en namens u tikken, vegen en tekst invoeren. Schakel dit alleen in als u de assistent met uw telefoon vertrouwt.</string>
     <string name="trust_this_gateway">Deze gateway vertrouwen?</string>
     <string name="trust_and_continue">Vertrouwen en doorgaan</string>
     <string name="cancel">Annuleren</string>

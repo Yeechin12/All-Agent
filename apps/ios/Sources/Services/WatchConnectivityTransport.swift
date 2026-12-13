@@ -136,6 +136,12 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
         // fails the interactive send and then fails again, silently, inside
         // the background transfer queue.
         let payload = try Self.boundedPayload(rawPayload)
+        // An already-expired notification will never display on the Watch,
+        // reachable or not: refuse it here instead of queueing a copy and
+        // reporting queuedForDelivery for it.
+        if Self.isExpiredNotificationPayload(payload, nowMs: WatchMessagingPayloadCodec.nowMs()) {
+            throw WatchMessageAcknowledgmentError.rejected("stale_or_expired")
+        }
         return try await Self.deliverPayload(
             prepareSession: {
                 try await self.ensureActivated()
@@ -172,6 +178,13 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
                 }
                 return (transport: "transferUserInfo", queuedForDelivery: queued)
             })
+    }
+
+    static func isExpiredNotificationPayload(_ payload: [String: Any], nowMs: Int64) -> Bool {
+        guard payload["type"] as? String == OpenClawWatchPayloadType.notify.rawValue,
+              let expiresAtMs = (payload["expiresAtMs"] as? NSNumber)?.int64Value
+        else { return false }
+        return expiresAtMs <= nowMs
     }
 
     /// WatchConnectivity rejects oversize dictionaries; align with the
@@ -260,6 +273,25 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
                     queuedForDelivery: false,
                     transport: "sendMessage")
             }
+        } catch let rejection as WatchMessageAcknowledgmentError {
+            // The Watch answered and explicitly refused the payload. Queueing
+            // a transferUserInfo copy would only deliver the same refusal
+            // later while reporting "queued" now: a rejected DirectNode setup
+            // looked queued instead of failed, and an expired notification
+            // reported queuedForDelivery for something that will never show.
+            if rejection.rejectionReason == "deferred_other_gateway" {
+                // The one refusal that already took custody: the Watch stored
+                // the notification in its deferred queue for its own gateway.
+                // Report queued honestly without adding a second copy that
+                // would occupy another deferred slot on arrival.
+                return WatchNotificationSendResult(
+                    deliveredImmediately: false,
+                    queuedForDelivery: true,
+                    transport: "watchDeferred")
+            }
+            Self.logger.error(
+                "watch payload rejected: \(rejection.rejectionReason, privacy: .public)")
+            throw rejection
         } catch {
             Self.logger.error("watch sendMessage failed: \(error.localizedDescription, privacy: .public)")
         }
@@ -298,7 +330,10 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
     }
 
     private func beginActivation(_ session: WCSession) {
-        if self.activationGate.beginActivation() {
+        // Reconcile against the live state so a stale recorded success
+        // cannot block reactivation after the session drops out of
+        // `.activated` without an observable delegate callback.
+        if self.activationGate.beginActivationIfNeeded(activationState: session.activationState) {
             session.activate()
         }
     }
@@ -469,6 +504,14 @@ extension WatchConnectivityTransport: WCSessionDelegate {
     }
 
     func sessionReachabilityDidChange(_ session: WCSession) {
+        // Reachability returning is a recovery opportunity even when no
+        // inactive/deactivate callback preceded it.
+        if WatchSessionActivationGate.shouldReactivate(
+            activationState: session.activationState,
+            isReachable: session.isReachable)
+        {
+            self.beginActivation(session)
+        }
         self.emitStatusUpdate(Self.status(for: session))
     }
 }

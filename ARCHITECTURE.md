@@ -51,15 +51,19 @@ Gateway 在服务器上永远读不到。设备端工具执行让「Agent 大脑
 ### 1. Android Computer-Use【fork 新增】
 
 ```
-Gateway 工具 screen_capture【fork 新增】+ 节点命令 mobile.screen.capture / mobile.ui.tap / mobile.ui.swipe / mobile.ui.setText / mobile.ui.clickText
+Gateway 工具 screen_capture【fork 新增】+ 八个节点命令 mobile.screen.capture / mobile.ui.tap / mobile.ui.longPress / mobile.ui.swipe / mobile.ui.setText / mobile.ui.clickText / mobile.ui.back / mobile.ui.home
   循环：
    1. 截图请求 → Android 节点 takeScreenshot（API 30+，你的模块已有）
    2. 截图 → 云端视觉 API（已定：用户自己的 key）→ 动作 JSON
       （优化：先取无障碍 UI 树【现有机制】，树不够再截图）
-   3. 动作（tap/swipe/setText）→ Android 节点 AccessibilityService
-      dispatchGesture 执行【你的模块已有，无 root】
+   3. 动作（tap/longPress/swipe/setText/clickText/back/home）→ Android 节点
+      AccessibilityService dispatchGesture 执行【你的模块已有，无 root】
    4. 执行回执 → Gateway → 回到 1，直到任务完成
-  安全门：敏感动作（支付/发送/退出登录）挂 exec-approvals 审批【现有机制】
+  安全门：八个命令全部 dangerous 分级 + 逐次审批（截图也一样，allow-once、
+      无审批通道 fail-closed）；tap/longPress/swipe/setText/clickText 强制
+      带 expectedPackage（截图报告的前台包名，执行时前台不符则手机拒绝，
+      back/home 豁免）；clickText 精确匹配控件文字；插件禁用时核心以
+      PLUGIN_POLICY_MISSING fail-closed，不会绕过审批直通手机
 ```
 
 ### 2. 健康数据【fork 新增工具入口】
@@ -110,7 +114,7 @@ watchOS App【自研，搁置】：抬腕速览/实时 workout 心率/快捷动�
 - 部署件：docker-compose、setup.sh、tailscale 文档
 
 **fork 新增（要写的）**：
-1. Gateway 工具注册：screen_capture（computer-use 循环 + tap/swipe/setText/clickText 逐次审批）
+1. Gateway 工具注册：screen_capture（computer-use 循环 + 八个命令逐次审批，含截图）
 2. Android 集成：你的 screen-control 模块复活进 App（manifest/权限/能力广播）
 3. 健康命令：health.summary + HealthSummaryService 扩展（数据类型+趋势）
 4. Android：微信通知监听、闹钟、通话记录（NotificationListener 等）

@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Point
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.graphics.Bitmap
 import android.graphics.Path
@@ -44,6 +45,8 @@ class AutoAccessibilityService : AccessibilityService() {
 
         /** True while the service is bound; drives capability broadcast refresh. */
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        private const val MAX_CLICK_TEXT_NODES = 10_000
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -139,12 +142,21 @@ class AutoAccessibilityService : AccessibilityService() {
 
     // ---------------------------------------------------------------- screenshot
 
+    /** A captured frame plus metadata read when the pixels arrived. */
+    data class CaptureFrame(
+        val bitmap: Bitmap,
+        val packageName: String?,
+        val timestampMs: Long,
+        val orientation: String,
+    )
+
     /**
      * Available since API 30; the app's minSdk is 31, so this path always
      * applies. Rate-limited by the system (~3/s). Fails with null when
-     * unauthorized, rate-limited, or the window is FLAG_SECURE.
+     * unauthorized, rate-limited, the window is FLAG_SECURE, or the
+     * foreground app changed mid-capture.
      */
-    fun screenshot(onResult: (Bitmap?) -> Unit) {
+    fun screenshot(onResult: (CaptureFrame?) -> Unit) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 screenshotApi30(onResult)
@@ -157,7 +169,12 @@ class AutoAccessibilityService : AccessibilityService() {
     }
 
     @TargetApi(Build.VERSION_CODES.R)
-    private fun screenshotApi30(onResult: (Bitmap?) -> Unit) {
+    private fun screenshotApi30(onResult: (CaptureFrame?) -> Unit) {
+        // Bracket the capture: if the foreground app changes while the
+        // shutter is in flight, the pixels and the reported package could
+        // describe different apps, and expectedPackage binding would then
+        // authorize taps on the wrong screen. Fail instead of guessing.
+        val packageBefore = foregroundPackage()
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
             mainExecutor,
@@ -172,7 +189,26 @@ class AutoAccessibilityService : AccessibilityService() {
                     } finally {
                         buffer.close()
                     }
-                    onResult(bitmap)
+                    if (bitmap == null) {
+                        onResult(null)
+                        return
+                    }
+                    val packageAfter = foregroundPackage()
+                    if (packageBefore != null && packageAfter != null &&
+                        packageBefore != packageAfter
+                    ) {
+                        bitmap.recycle()
+                        onResult(null)
+                        return
+                    }
+                    onResult(
+                        CaptureFrame(
+                            bitmap = bitmap,
+                            packageName = packageAfter ?: packageBefore,
+                            timestampMs = System.currentTimeMillis(),
+                            orientation = orientationName(),
+                        ),
+                    )
                 }
 
                 override fun onFailure(errorCode: Int) {
@@ -240,51 +276,105 @@ class AutoAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Clicks the control matching [text] only when exactly one distinct
-     * clickable target matches; multiple targets are reported instead of
-     * guessing (e.g. two "发送" buttons). Every node touched — matches and
-     * their ancestor chains — is recycled exactly once.
+     * Clicks the control exactly labeled [text] only when exactly one
+     * distinct visible, enabled clickable target matches; multiple targets
+     * are reported instead of guessing (e.g. two "发送" buttons). Matching
+     * is exact (after trimming) on text or content description, never a
+     * substring: approving "删除" must not click "删除账号". Every node
+     * touched is recycled exactly once, except retained targets, which are
+     * recycled after the click attempt.
      */
     fun clickTextUnique(text: String): ClickTextResult {
+        val target = text.trim()
+        if (target.isEmpty()) return ClickTextResult.NotFound
         val root = rootInActiveWindow ?: return ClickTextResult.NotFound
-        val toRecycle: MutableSet<AccessibilityNodeInfo> =
+        val retained: MutableSet<AccessibilityNodeInfo> =
             Collections.newSetFromMap(IdentityHashMap())
-        toRecycle.add(root)
+        val targetsByIdentity = LinkedHashMap<String, AccessibilityNodeInfo>()
+        var visited = 0
+        var overflow = false
+
+        // Depth-first walk carrying the nearest clickable ancestor. Nodes
+        // are recycled on the way out unless retained as click targets;
+        // ancestors still on the stack are recycled by their own frame.
+        fun walk(node: AccessibilityNodeInfo, clickableAncestor: AccessibilityNodeInfo?) {
+            if (overflow) return
+            visited += 1
+            if (visited > MAX_CLICK_TEXT_NODES) {
+                overflow = true
+                return
+            }
+            val clickable = if (node.isClickable) node else clickableAncestor
+            val labeled =
+                clickTextExactMatch(node.text?.toString(), target) ||
+                    clickTextExactMatch(node.contentDescription?.toString(), target)
+            if (labeled && node.isVisibleToUser && clickable != null &&
+                clickable.isVisibleToUser && clickable.isEnabled
+            ) {
+                val bounds = Rect().also { clickable.getBoundsInScreen(it) }
+                val identity =
+                    clickTargetIdentityKey(
+                        packageName = clickable.packageName?.toString(),
+                        className = clickable.className?.toString(),
+                        viewIdResourceName = clickable.viewIdResourceName,
+                        windowId = clickable.windowId,
+                        bounds = bounds,
+                        text = clickable.text?.toString(),
+                        contentDescription = clickable.contentDescription?.toString(),
+                    )
+                // The same button can appear twice in the tree (or match via
+                // both its own label and a child); identical identity is one
+                // target, not an ambiguity.
+                if (!targetsByIdentity.containsKey(identity)) {
+                    targetsByIdentity[identity] = clickable
+                    retained.add(clickable)
+                }
+            }
+            for (index in 0 until node.childCount) {
+                val child = try {
+                    node.getChild(index)
+                } catch (t: Throwable) {
+                    null
+                } ?: continue
+                try {
+                    walk(child, clickable)
+                } finally {
+                    if (!retained.contains(child)) recycleQuietly(child)
+                }
+                if (overflow) break
+            }
+        }
+
         try {
-            val matches = try {
-                root.findAccessibilityNodeInfosByText(text)
+            try {
+                walk(root, null)
             } catch (t: Throwable) {
                 return ClickTextResult.Failed
             }
-            toRecycle.addAll(matches)
-            // Distinct clickable ancestors: a text node and its parent often
-            // both match but resolve to the same button — that is one target.
-            val targets = mutableListOf<AccessibilityNodeInfo>()
-            for (node in matches) {
-                var current: AccessibilityNodeInfo? = node
-                while (current != null) {
-                    toRecycle.add(current)
-                    if (current.isClickable) {
-                        if (targets.none { it === current }) targets.add(current)
-                        break
-                    }
-                    current = current.parent
-                }
-            }
+            if (overflow) return ClickTextResult.Failed
             return when {
-                targets.isEmpty() -> ClickTextResult.NotFound
-                targets.size > 1 -> ClickTextResult.Ambiguous(targets.size)
+                targetsByIdentity.isEmpty() -> ClickTextResult.NotFound
+                targetsByIdentity.size > 1 ->
+                    ClickTextResult.Ambiguous(targetsByIdentity.size)
                 else -> {
-                    val ok = try {
-                        targets.single().performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    } catch (t: Throwable) {
-                        false
+                    val only = targetsByIdentity.values.single()
+                    // Re-check right before acting: the control may have
+                    // been hidden or disabled since the walk.
+                    if (!only.refresh() || !only.isVisibleToUser || !only.isEnabled) {
+                        ClickTextResult.Failed
+                    } else {
+                        val ok = try {
+                            only.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        } catch (t: Throwable) {
+                            false
+                        }
+                        if (ok) ClickTextResult.Clicked else ClickTextResult.Failed
                     }
-                    if (ok) ClickTextResult.Clicked else ClickTextResult.Failed
                 }
             }
         } finally {
-            toRecycle.forEach(::recycleQuietly)
+            retained.forEach(::recycleQuietly)
+            if (!retained.contains(root)) recycleQuietly(root)
         }
     }
 
@@ -326,3 +416,34 @@ class AutoAccessibilityService : AccessibilityService() {
         runCatching { node.recycle() }
     }
 }
+
+/** Exact label match for clickText: trimmed equality, never substring. */
+internal fun clickTextExactMatch(candidate: String?, target: String): Boolean {
+    val normalized = candidate?.trim().orEmpty()
+    return normalized.isNotEmpty() && normalized == target.trim()
+}
+
+/**
+ * Stable identity of a clickable target, so the same button reached via
+ * different tree paths (or duplicate nodes) counts once. Bounds are part
+ * of the key: two genuinely separate identical buttons sit in different
+ * places and stay ambiguous.
+ */
+internal fun clickTargetIdentityKey(
+    packageName: String?,
+    className: String?,
+    viewIdResourceName: String?,
+    windowId: Int,
+    bounds: Rect,
+    text: String?,
+    contentDescription: String?,
+): String =
+    listOf(
+        packageName.orEmpty(),
+        className.orEmpty(),
+        viewIdResourceName.orEmpty(),
+        windowId.toString(),
+        "${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}",
+        text?.trim().orEmpty(),
+        contentDescription?.trim().orEmpty(),
+    ).joinToString("|")

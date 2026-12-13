@@ -1,6 +1,10 @@
 package ai.openclaw.app.node
 
 import ai.openclaw.app.gateway.InvokeResult
+import ai.openclaw.app.screencontrol.clickTargetIdentityKey
+import ai.openclaw.app.screencontrol.clickTextExactMatch
+import ai.openclaw.app.screencontrol.gestureTimeoutMs
+import android.graphics.Rect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
@@ -151,6 +155,51 @@ class ScreenControlHandlerTest : NodeHandlerRobolectricTest() {
     assertEquals(1080 to 2400, captureScaledSize(1080, 2400, 1080))
     assertEquals(1080 to 2340, captureScaledSize(1440, 3120, 1080))
     assertEquals(720 to 1600, captureScaledSize(1080, 2400, 720))
+  }
+
+  @Test
+  fun pointsWithinDisplay_rechecksBoundsAfterRotation() {
+    // Portrait bounds pass; the same point is outside after rotating to
+    // landscape, which is why bounds are rechecked inside the mutex.
+    assertTrue(pointsWithinDisplay(listOf(500f to 2000f), 1080, 2400))
+    assertFalse(pointsWithinDisplay(listOf(500f to 2000f), 2400, 1080))
+    assertFalse(pointsWithinDisplay(listOf(1080f to 10f), 1080, 2400))
+    assertFalse(pointsWithinDisplay(listOf(-1f to 10f), 1080, 2400))
+    // Unknown display size cannot prove a point wrong.
+    assertTrue(pointsWithinDisplay(listOf(500f to 2000f), 0, 0))
+  }
+
+  @Test
+  fun gestureTimeout_outlastsMaximumDuration() {
+    assertTrue(gestureTimeoutMs(5_000L) > 5_000L)
+    assertEquals(7_000L, gestureTimeoutMs(5_000L))
+    assertEquals(2_040L, gestureTimeoutMs(40L))
+  }
+
+  @Test
+  fun clickTextExactMatch_neverMatchesSubstring() {
+    assertTrue(clickTextExactMatch("删除", "删除"))
+    assertTrue(clickTextExactMatch(" 删除 ", "删除"))
+    assertFalse(clickTextExactMatch("删除账号", "删除"))
+    assertFalse(clickTextExactMatch("删", "删除"))
+    assertFalse(clickTextExactMatch(null, "删除"))
+    assertFalse(clickTextExactMatch("", "删除"))
+  }
+
+  @Test
+  fun clickTargetIdentity_sameButtonSameKeyDistinctButtonsDiffer() {
+    fun key(left: Int) =
+      clickTargetIdentityKey(
+        packageName = "com.example.app",
+        className = "android.widget.Button",
+        viewIdResourceName = null,
+        windowId = 1,
+        bounds = Rect(left, 100, left + 200, 180),
+        text = "发送",
+        contentDescription = null,
+      )
+    assertEquals(key(0), key(0))
+    assertFalse(key(0) == key(300))
   }
 
   @Test

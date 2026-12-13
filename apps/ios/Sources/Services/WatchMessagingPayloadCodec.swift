@@ -96,6 +96,16 @@ enum WatchMessagingPayloadCodec {
         ]
         payload["sentAtMs"] = message.sentAtMs
         payload["resetResolutionAttemptId"] = ExactOpaqueIdentifier.exact(message.resetResolutionAttemptId)
+        if payload["resetResolutionAttemptId"] != nil, message.approval.allowedDecisions.isEmpty {
+            // Wire contract: a prompt carrying a reset attempt but no allowed
+            // decisions is not a displayable approval. It is the reset-only
+            // signal sent when the phone rejected a queued Watch decision
+            // without holding the prompt (queue full, unscoped legacy reply,
+            // another gateway's approval), so the Watch unfreezes the exact
+            // attempt instead of waiting on a snapshot merge that preserves
+            // its resolving state.
+            payload["resolutionResetOnly"] = true
+        }
         return payload
     }
 

@@ -386,6 +386,32 @@ class NotificationsHandlerTest {
       assertEquals(0, payload.getValue("count").jsonPrimitive.int)
     }
 
+  @Test
+  fun notificationsActionsRefusedDuringQuietHours() =
+    runTest {
+      val provider =
+        FakeNotificationsStateProvider(
+          DeviceNotificationSnapshot(
+            enabled = true,
+            connected = true,
+            notifications = listOf(sampleEntry("n1")),
+          ),
+        )
+      provider.policy = provider.policy.copy(quietHoursEnabled = true)
+      val handler = provider.handler(appContext(), nowEpochMs = { quietInstantMs() })
+
+      for (action in listOf("open", "dismiss")) {
+        val result = handler.handleNotificationsActions("""{"key":"n1","action":"$action"}""")
+        assertFalse(result.ok)
+        assertEquals("NOTIFICATIONS_QUIET_HOURS", result.error?.code)
+      }
+      val reply =
+        handler.handleNotificationsActions("""{"key":"n1","action":"reply","replyText":"hi"}""")
+      assertFalse(reply.ok)
+      assertEquals("NOTIFICATIONS_QUIET_HOURS", reply.error?.code)
+      assertEquals(0, provider.actionRequests)
+    }
+
   private fun quietInstantMs(): Long {
     // Find an instant that is 23:30 in the device default zone.
     val zone = java.time.ZoneId.systemDefault()

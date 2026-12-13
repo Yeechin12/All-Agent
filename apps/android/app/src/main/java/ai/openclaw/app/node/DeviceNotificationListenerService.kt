@@ -462,6 +462,14 @@ class DeviceNotificationListenerService : NotificationListenerService() {
         }
         ?: return notificationActionError("NOTIFICATION_NOT_FOUND", "notification key not found")
     val policy = securePrefs.getNotificationForwardingPolicy(appPackageName = packageName)
+    // Re-check quiet hours against the live notification, mirroring the
+    // handler gate so no caller can act during quiet hours.
+    if (policy.enabled && policy.isWithinQuietHours(nowEpochMs = System.currentTimeMillis())) {
+      return notificationActionError(
+        "NOTIFICATIONS_QUIET_HOURS",
+        "notification actions are unavailable during quiet hours",
+      )
+    }
     if (!policy.allowsNotificationAction(
         sbn.packageName,
         write = request.kind != NotificationActionKind.Open,

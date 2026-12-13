@@ -22,6 +22,12 @@ enum IOSDeviceSettingsActions {
     {
         let canInitiate = canInitiate ?? isCurrent
         guard !Task.isCancelled, isCurrent() else { return false }
+        // Bind a health enable to the revocation generation from before the
+        // consent dialog: a local disable() while consent is on screen must
+        // cancel this enable instead of letting Allow turn the switch back on.
+        let healthGeneration = key == .healthSummaryEnabled && value == .boolean(true)
+            ? HealthAuthorization.generation
+            : nil
         let required = IOSDeviceSettingsConsent.required(for: key, value: value, locationMode: self.locationMode)
         if let required {
             guard canInitiate(), await confirm(required) else { return false }
@@ -36,7 +42,8 @@ enum IOSDeviceSettingsActions {
             appearanceModel: appearanceModel,
             confirm: confirm,
             isCurrent: isCurrent,
-            canInitiate: canInitiate)
+            canInitiate: canInitiate,
+            healthGeneration: healthGeneration)
     }
 
     private static func apply(
@@ -46,7 +53,8 @@ enum IOSDeviceSettingsActions {
         appearanceModel: AppAppearanceModel,
         confirm: @MainActor (IOSDeviceSettingsConsent) async -> Bool,
         isCurrent: @escaping @MainActor @Sendable () -> Bool,
-        canInitiate: @escaping @MainActor @Sendable () -> Bool) async throws -> Bool
+        canInitiate: @escaping @MainActor @Sendable () -> Bool,
+        healthGeneration: UInt64? = nil) async throws -> Bool
     {
         switch (key, value) {
         case let (.appearance, .string(raw)):
@@ -67,7 +75,9 @@ enum IOSDeviceSettingsActions {
                 // Consent was just granted in the foreground; commit authority
                 // deliberately excludes scene phase so the HealthKit result
                 // survives lock screen / Notification Center during the prompt.
-                try await HealthAuthorization.enable(isCurrent: isCurrent)
+                try await HealthAuthorization.enable(
+                    isCurrent: isCurrent,
+                    expectedGeneration: healthGeneration)
             } else {
                 HealthAuthorization.disable()
             }

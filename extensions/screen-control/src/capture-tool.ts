@@ -158,7 +158,7 @@ export function createScreenCaptureTool(): AnyAgentTool {
               : "")
           : "Screen capture") +
         (capture.packageName
-          ? `. Foreground app: ${capture.packageName} — pass expectedPackage: ${JSON.stringify(capture.packageName)} on tap/swipe/setText/clickText so the phone refuses if the app changed`
+          ? `. Foreground app: ${capture.packageName} — pass expectedPackage: ${JSON.stringify(capture.packageName)} on tap/longPress/swipe/setText/clickText (required; refused without it) so the phone refuses if the app changed`
           : "");
       return {
         content: [

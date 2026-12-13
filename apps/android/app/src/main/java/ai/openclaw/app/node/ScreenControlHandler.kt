@@ -30,9 +30,10 @@ import kotlin.coroutines.resume
  *
  * Params are strictly typed (numbers must be JSON numbers, text must be a
  * JSON string) so what the operator approval prompt shows is exactly what
- * executes. Touch actions accept an optional expectedPackage: when the
- * foreground app no longer matches the captured screen, the action is
- * refused with TARGET_STALE instead of tapping the wrong app.
+ * executes. Coordinate/text actions carry expectedPackage (required by the
+ * plugin policy): when the foreground app no longer matches the captured
+ * screen, the action is refused with TARGET_STALE instead of tapping the
+ * wrong app.
  */
 class ScreenControlHandler {
 
@@ -87,19 +88,19 @@ class ScreenControlHandler {
         usePng: Boolean,
     ): InvokeResult {
         return try {
-            val bitmap = withContext(Dispatchers.Main) {
-                suspendCancellableBitmap { onResult ->
+            val frame = withContext(Dispatchers.Main) {
+                suspendCancellableFrame { onResult ->
                     ScreenControl.screenshot(onResult)
                 }
             }
-            if (bitmap == null) {
+            if (frame == null) {
                 return nodeInvokeError(
                     "SCREENSHOT_UNAVAILABLE",
                     "accessibility screenshot failed (service not connected, rate-limited, or secure window)",
                 )
             }
             withContext(Dispatchers.Default) {
-                encodeCapture(bitmap, maxWidth, quality, usePng)
+                encodeCapture(frame, maxWidth, quality, usePng)
             }
         } catch (err: CancellationException) {
             throw err
@@ -112,11 +113,12 @@ class ScreenControlHandler {
     }
 
     private fun encodeCapture(
-        bitmap: Bitmap,
+        frame: AutoAccessibilityService.CaptureFrame,
         maxWidth: Int,
         quality: Int,
         usePng: Boolean,
     ): InvokeResult {
+        val bitmap = frame.bitmap
         val screenWidth = bitmap.width
         val screenHeight = bitmap.height
         val (width, height) = captureScaledSize(screenWidth, screenHeight, maxWidth)
@@ -146,9 +148,11 @@ class ScreenControlHandler {
                         put("screenWidth", screenWidth)
                         put("screenHeight", screenHeight)
                         put("scale", if (width > 0) screenWidth.toDouble() / width else 1.0)
-                        ScreenControl.foregroundPackage()?.let { put("packageName", it) }
-                        put("timestampMs", System.currentTimeMillis())
-                        put("orientation", ScreenControl.orientationName())
+                        // Metadata captured with the pixels, not at encode
+                        // time: the foreground app may have changed since.
+                        frame.packageName?.let { put("packageName", it) }
+                        put("timestampMs", frame.timestampMs)
+                        put("orientation", frame.orientation)
                     },
                 ),
             )
@@ -167,6 +171,7 @@ class ScreenControlHandler {
         if (!expectedValid) return invalidRequest("expectedPackage must be a string")
         return actionMutex.withLock {
             preActionCheck(expected)?.let { return@withLock it }
+            coordinatesOutOfBounds(x to y)?.let { return@withLock it }
             val ok = ScreenControl.tap(x, y)
             if (ok) okJson("clicked")
             else gestureFailed()
@@ -187,6 +192,7 @@ class ScreenControlHandler {
         if (!expectedValid) return invalidRequest("expectedPackage must be a string")
         return actionMutex.withLock {
             preActionCheck(expected)?.let { return@withLock it }
+            coordinatesOutOfBounds(x to y)?.let { return@withLock it }
             val ok = ScreenControl.longPress(x, y, durationMs)
             if (ok) okJson("longPressed")
             else gestureFailed()
@@ -209,6 +215,7 @@ class ScreenControlHandler {
         if (!expectedValid) return invalidRequest("expectedPackage must be a string")
         return actionMutex.withLock {
             preActionCheck(expected)?.let { return@withLock it }
+            coordinatesOutOfBounds(x1 to y1, x2 to y2)?.let { return@withLock it }
             val ok = ScreenControl.swipe(x1, y1, x2, y2, durationMs)
             if (ok) okJson("swiped")
             else gestureFailed()
@@ -377,18 +384,25 @@ class ScreenControlHandler {
     }
 
     /**
-     * A screen-pixel coordinate: finite, non-negative, and inside the real
-     * display when its size is known. Null means invalid.
+     * A screen-pixel coordinate: finite and non-negative. Display bounds
+     * are checked inside the action mutex (see [coordinatesOutOfBounds]),
+     * because the display can rotate while the action queues. Null means
+     * invalid.
      */
     private fun JsonObject?.coordinate(key: String): Float? {
         val value = (strictNumber(key) as? StrictNumber.Value)?.value ?: return null
         if (value < 0) return null
-        val size = ScreenControl.realScreenSize()
-        if (size != null && size.x > 0 && size.y > 0) {
-            val limit = if (key.startsWith("x")) size.x else size.y
-            if (value >= limit) return null
-        }
         return value.toFloat()
+    }
+
+    /** Error when any point falls outside the current display; null when usable. */
+    private fun coordinatesOutOfBounds(vararg points: Pair<Float, Float>): InvokeResult? {
+        val size = ScreenControl.realScreenSize() ?: return null
+        return if (pointsWithinDisplay(points.toList(), size.x, size.y)) {
+            null
+        } else {
+            invalidRequest("coordinates outside the current display bounds; capture again")
+        }
     }
 
     /** Optional expectedPackage as (valid, package); absent is valid with null. */
@@ -400,23 +414,23 @@ class ScreenControlHandler {
                 if (raw.value.isBlank()) false to null else true to raw.value
         }
 
-    private suspend fun suspendCancellableBitmap(
-        start: (onResult: (Bitmap?) -> Unit) -> Unit,
-    ): Bitmap? =
+    private suspend fun suspendCancellableFrame(
+        start: (onResult: (AutoAccessibilityService.CaptureFrame?) -> Unit) -> Unit,
+    ): AutoAccessibilityService.CaptureFrame? =
         withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 val settled = AtomicBoolean(false)
-                start { bitmap ->
+                start { frame ->
                     if (!settled.compareAndSet(false, true)) {
-                        bitmap?.recycle()
+                        frame?.bitmap?.recycle()
                         return@start
                     }
                     if (cont.isActive) {
-                        cont.resume(bitmap)
+                        cont.resume(frame)
                     } else {
                         // Caller already cancelled/timed out: free the frame
                         // instead of leaking a full-screen bitmap to GC.
-                        bitmap?.recycle()
+                        frame?.bitmap?.recycle()
                     }
                 }
             }
@@ -441,4 +455,20 @@ internal fun captureScaledSize(width: Int, height: Int, maxWidth: Int): Pair<Int
     if (width <= maxWidth || width <= 0) return width to height
     val scaledHeight = (height.toDouble() * maxWidth / width).toInt().coerceAtLeast(1)
     return maxWidth to scaledHeight
+}
+
+/**
+ * True when every point lies inside a display of the given size. Unknown
+ * or degenerate sizes cannot prove a point wrong, so they pass; the
+ * gesture itself will fail honestly if the point is unreachable.
+ */
+internal fun pointsWithinDisplay(
+    points: List<Pair<Float, Float>>,
+    displayWidth: Int,
+    displayHeight: Int,
+): Boolean {
+    if (displayWidth <= 0 || displayHeight <= 0) return true
+    return points.all { (x, y) ->
+        x >= 0f && y >= 0f && x < displayWidth && y < displayHeight
+    }
 }

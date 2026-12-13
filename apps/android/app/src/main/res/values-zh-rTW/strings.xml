@@ -1,5 +1,6 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">OpenClaw Node</string>
+    <string name="accessibility_screen_control_description">All-Agent 螢幕控制：允許助手檢視和讀取你的螢幕內容，並代你進行點按、滑動和文字輸入。僅當你信任助手操作你的手機時才啟用。</string>
     <string name="trust_this_gateway">信任此閘道？</string>
     <string name="trust_and_continue">信任並繼續</string>
     <string name="cancel">取消</string>

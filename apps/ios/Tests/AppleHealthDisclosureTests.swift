@@ -19,6 +19,23 @@ struct AppleHealthDisclosureTests {
         #expect(consent.detail.contains("results may remain in chat history"))
     }
 
+    @Test func `health consent detail matches the i18n baseline source exactly`() {
+        // This string is the `apps/.i18n/native-source.json` baseline entry
+        // for the consent detail (regenerate with
+        // `pnpm native:i18n:baseline` when it changes). Pinning it here
+        // keeps the disclosure, its translations, and this test from
+        // drifting apart silently.
+        #expect(IOSDeviceSettingsConsent.healthSummary.detail == """
+        OpenClaw reads steps, sleep stages, resting heart rate, HRV, blood oxygen, heart rate \
+        zones, and workouts from Apple Health only when a summary is requested. A summary can \
+        cover up to the last 30 days as day-by-day trends and includes this device's time zone \
+        identifier. Your agent can request summaries on its own, including on a schedule, \
+        without asking each time. Only these day-by-day aggregates leave this device through \
+        OpenClaw to your configured AI provider; raw samples stay on this device and results \
+        may remain in chat history.
+        """)
+    }
+
     @Test func `consent names whether the request came from this device or the web dashboard`() {
         let consent = IOSDeviceSettingsConsent.healthSummary
 

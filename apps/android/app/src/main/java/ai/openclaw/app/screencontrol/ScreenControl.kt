@@ -1,6 +1,5 @@
 package ai.openclaw.app.screencontrol
 
-import android.graphics.Bitmap
 import android.graphics.Point
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -32,10 +31,10 @@ object ScreenControl {
     fun realScreenSize(): Point? = AutoAccessibilityService.instance?.realScreenSize()
 
     suspend fun tap(x: Float, y: Float): Boolean =
-        gesture { service, onResult -> service.tap(x, y, onResult = onResult) }
+        gesture(TAP_DURATION_MS) { service, onResult -> service.tap(x, y, onResult = onResult) }
 
     suspend fun longPress(x: Float, y: Float, durationMs: Long = 600): Boolean =
-        gesture { service, onResult -> service.longPress(x, y, durationMs, onResult) }
+        gesture(durationMs) { service, onResult -> service.longPress(x, y, durationMs, onResult) }
 
     suspend fun swipe(
         x1: Float,
@@ -44,13 +43,19 @@ object ScreenControl {
         y2: Float,
         durationMs: Long = 300,
     ): Boolean =
-        gesture { service, onResult -> service.swipe(x1, y1, x2, y2, durationMs, onResult) }
+        gesture(durationMs) { service, onResult ->
+            service.swipe(x1, y1, x2, y2, durationMs, onResult)
+        }
 
     private suspend fun gesture(
+        durationMs: Long,
         start: (AutoAccessibilityService, (Boolean) -> Unit) -> Unit,
     ): Boolean {
         val service = AutoAccessibilityService.instance ?: return false
-        return withTimeoutOrNull(GESTURE_TIMEOUT_MS) {
+        // Timeout must outlast the gesture itself: a 5 s long-press with a
+        // 5 s timeout reports failure for an action that actually ran, and
+        // releases the caller's mutex while the finger is still down.
+        return withTimeoutOrNull(gestureTimeoutMs(durationMs)) {
             suspendCancellableCoroutine { cont ->
                 start(service) { ok ->
                     if (cont.isActive) cont.resume(ok)
@@ -78,10 +83,16 @@ object ScreenControl {
      * On-demand screenshot through the accessibility service (API 30+;
      * the app minSdk is 31). Callbacks with null on failure.
      */
-    fun screenshot(onResult: (Bitmap?) -> Unit) {
+    fun screenshot(onResult: (AutoAccessibilityService.CaptureFrame?) -> Unit) {
         AutoAccessibilityService.instance?.screenshot(onResult)
             ?: onResult(null)
     }
 
-    private const val GESTURE_TIMEOUT_MS = 5_000L
+    private const val TAP_DURATION_MS = 40L
 }
+
+/** Gesture wait budget: the gesture duration plus completion slack. */
+internal fun gestureTimeoutMs(durationMs: Long): Long =
+    durationMs.coerceAtLeast(1L) + GESTURE_TIMEOUT_SLACK_MS
+
+internal const val GESTURE_TIMEOUT_SLACK_MS = 2_000L

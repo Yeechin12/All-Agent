@@ -84,7 +84,12 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
     }
 
     private func beginActivation(_ session: WCSession) {
-        if self.activationGate.beginActivation() {
+        // sessionDidBecomeInactive/sessionDidDeactivate are iOS-only and
+        // never fire on watchOS, so the gate must reconcile its recorded
+        // success against the live activationState here; otherwise a
+        // session that dropped out of `.activated` could never reactivate
+        // and every send failed with "session stayed inactive" forever.
+        if self.activationGate.beginActivationIfNeeded(activationState: session.activationState) {
             session.activate()
         }
     }
@@ -150,7 +155,10 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
                     decision: decision,
                     replyId: attemptID,
                     sentAtMs: Self.nowMs()))
-            return await self.sendPayload(payload, session: session)
+            return await self.sendPayload(
+                payload,
+                session: session,
+                explicitRejectionIsFinal: true)
         }
     }
 
@@ -251,6 +259,7 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
         _ payload: [String: Any],
         session: WCSession,
         allowQueuedDelivery: Bool = true,
+        explicitRejectionIsFinal: Bool = false,
         isolation: isolated (any Actor)? = #isolation) async -> WatchReplySendResult
     {
         var requiresCanonicalReadback = false
@@ -260,6 +269,17 @@ final class WatchConnectivityReceiver: NSObject, @unchecked Sendable {
                 return WatchReplySendResult(
                     delivery: .delivered,
                     errorMessage: nil,
+                    requiresCanonicalReadback: false)
+            } catch let rejection as WatchMessageAcknowledgmentError where explicitRejectionIsFinal {
+                // The iPhone answered and refused custody (for an approval
+                // decision: unscoped, or its pending queue is full). That is
+                // a definitive not-sent, not an uncertain delivery: queueing
+                // a transfer copy would freeze the approval buttons behind a
+                // decision the phone already turned away, so report notSent
+                // and let the user retry.
+                return WatchReplySendResult(
+                    delivery: .notSent,
+                    errorMessage: rejection.localizedDescription,
                     requiresCanonicalReadback: false)
             } catch {
                 // The immediate send may have reached the iPhone before its reply path
@@ -632,7 +652,17 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
         self.beginActivation(session)
     }
 
-    func sessionReachabilityDidChange(_: WCSession) {
+    func sessionReachabilityDidChange(_ session: WCSession) {
+        // On watchOS this (plus the live activationState check in
+        // beginActivation) is the recovery path: the inactive/deactivate
+        // callbacks below are iOS-only and never fire here. Reachability
+        // returning while not activated must reactivate, not just replay.
+        if WatchSessionActivationGate.shouldReactivate(
+            activationState: session.activationState,
+            isReachable: session.isReachable)
+        {
+            self.beginActivation(session)
+        }
         Task { @MainActor in self.replayChatDelivery() }
     }
 
@@ -735,6 +765,32 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
             }
             return
         }
+        if (payload["type"] as? String) == WatchPayloadType.execApprovalPrompt.rawValue,
+           payload["resolutionResetOnly"] as? Bool == true
+        {
+            // Reset-only prompt: the iPhone rejected (or expired) a queued
+            // decision without holding the prompt, so there is no approval
+            // card to upsert. Unfreeze the exact attempt directly, bypassing
+            // gateway deferral; the attempt ID scopes it to the right record
+            // even when that record belongs to a non-active gateway.
+            let approval = payload["approval"].flatMap(Self.normalizeObject)
+            guard let approvalId = WatchApprovalID.exact(approval?["id"] as? String),
+                  let attemptID = (payload["resetResolutionAttemptId"] as? String)
+                  .flatMap({ $0.isEmpty ? nil : $0 })
+            else {
+                acknowledgment?.reject(reason: "unsupported_payload")
+                return
+            }
+            let gatewayStableID = WatchGatewayID.exact(approval?["gatewayStableID"] as? String)
+            Task { @MainActor in
+                self.store.resetExecApprovalResolution(
+                    approvalId: approvalId,
+                    gatewayStableID: gatewayStableID,
+                    attemptID: attemptID)
+                acknowledgment?.accept()
+            }
+            return
+        }
         let appSnapshot = (payload[WatchPayloadType.appSnapshot.rawValue] as? [String: Any])
             .flatMap(WatchAppSnapshotMessage.parsePayload)
         let execApprovalSnapshot =
@@ -771,8 +827,10 @@ extension WatchConnectivityReceiver: WCSessionDelegate {
             switch message {
             case let .notification(incoming):
                 // Cross-gateway/deferred notifications must not ACK as
-                // delivered: the phone then keeps a queued copy and its
-                // send result stays honest.
+                // delivered. The deferred_other_gateway rejection tells the
+                // phone this Watch took deferred custody, so it reports
+                // queued without sending a second copy; stale_or_expired
+                // tells it the notification will never show.
                 switch self.store.consume(message: incoming, transport: transport) {
                 case .displayed, .duplicate:
                     acknowledgment?.accept()
