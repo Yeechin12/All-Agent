@@ -8,7 +8,11 @@ import {
 } from "../infra/exec-approval-text-sanitize.js";
 import { resolveCanonicalPluginApprovalRequestAllowedDecisions } from "../infra/plugin-approval-canonical-decisions.js";
 import type { PluginApprovalRequestPayload } from "../infra/plugin-approvals.js";
-import { resolvePluginApprovalTimeoutMs } from "../infra/plugin-approvals.js";
+import {
+  PLUGIN_APPROVAL_DESCRIPTION_MAX_LENGTH,
+  PLUGIN_APPROVAL_TITLE_MAX_LENGTH,
+  resolvePluginApprovalTimeoutMs,
+} from "../infra/plugin-approvals.js";
 import type { PluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.types.js";
 import type { OpenClawPluginNodeInvokePolicyContext } from "../plugins/types.js";
 import type { AgentRuntimeIdentity } from "./agent-runtime-identity-token.js";
@@ -116,15 +120,18 @@ export function createPluginNodeInvokeApprovalRuntime(params: {
       const { allowedDecisions, binding: placementGrant } = placementGrantResolution;
       const request: PluginApprovalRequestPayload = {
         pluginId: params.pluginId,
-        // Internal node prompts truncate; RPC ingress rejects oversized prompts.
+        // Internal node prompts truncate at the presentation caps; RPC
+        // ingress keeps its own tighter schema cap and rejects oversized
+        // prompts. The description cap must fit a full payload preview
+        // (screen-control setText) so approval is never blind.
         // Normalize before escaping so empty prompts still fail closed.
         title: truncateUtf16Safe(
           sanitizeExecApprovalDisplayText(normalizeOptionalString(input.title) ?? ""),
-          80,
+          PLUGIN_APPROVAL_TITLE_MAX_LENGTH,
         ),
         description: truncateUtf16Safe(
           sanitizeExecApprovalWarningText(normalizeOptionalString(input.description) ?? ""),
-          256,
+          PLUGIN_APPROVAL_DESCRIPTION_MAX_LENGTH,
         ),
         scope: input.scope ? sanitizeApprovalScope(input.scope) : null,
         severity: input.severity ?? "warning",

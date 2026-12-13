@@ -98,7 +98,7 @@ describe("prepareExecApprovalPresentation", () => {
 
   it("applies plugin limits by Unicode code point after sanitization", () => {
     const title = rocket.repeat(80);
-    const description = shield.repeat(512);
+    const description = shield.repeat(1600);
 
     expect(plugin({ title, description })).toMatchObject({ kind: "plugin", title, description });
     expect(() => plugin({ title: `${title}${rocket}`, description })).toThrow(invalidPresentation);

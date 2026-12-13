@@ -1,6 +1,5 @@
 package ai.openclaw.app.node
 
-import ai.openclaw.app.gateway.InvokeResult
 import ai.openclaw.app.screencontrol.clickTargetIdentityKey
 import ai.openclaw.app.screencontrol.clickTextExactMatch
 import ai.openclaw.app.screencontrol.gestureTimeoutMs

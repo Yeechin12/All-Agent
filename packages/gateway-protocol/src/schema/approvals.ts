@@ -150,7 +150,9 @@ export const ExecApprovalPresentationSchema = Type.Object(
 export const PluginApprovalPresentationSchema = closedObject({
   kind: Type.Literal("plugin"),
   title: Type.String({ minLength: 1, maxLength: 80 }),
-  description: Type.String({ minLength: 1, maxLength: 512 }),
+  // Matches PLUGIN_APPROVAL_DESCRIPTION_MAX_LENGTH: internally minted
+  // node-invoke prompts carry a full payload preview in the description.
+  description: Type.String({ minLength: 1, maxLength: 1600 }),
   detail: Type.Optional(Type.String({ minLength: 1, maxLength: 16_384 })),
   severity: PluginApprovalSeveritySchema,
   pluginId: Type.Optional(Type.Union([NonEmptyString, Type.Null()])),

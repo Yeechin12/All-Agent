@@ -451,7 +451,6 @@ class NotificationNodeEventOutboxTest {
       }
     }
 
-
   @Test
   fun removedEventsAgeFromRemovalNotOriginalPostTime() =
     runBlocking {

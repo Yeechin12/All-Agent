@@ -94,7 +94,6 @@ class NotificationsHandler internal constructor(
     // actions and require an explicit allowlist entry; blocklist mode is
     // read-only. The listener service re-checks against the live
     // StatusBarNotification, so a stale snapshot cannot widen access.
-    val policy = readPolicy()
     val target = snapshot.notifications.firstOrNull { it.key == key }
     if (target != null &&
       !policy.allowsNotificationAction(target.packageName, write = action != NotificationActionKind.Open)

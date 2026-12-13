@@ -48,6 +48,52 @@ function readCoordinate(params: Record<string, unknown>, key: string): string {
   return typeof value === "number" && Number.isFinite(value) ? String(value) : "?";
 }
 
+// Approval titles are capped at 80 chars and descriptions at 1600 by core;
+// the full action preview lives in the description, so preview segments are
+// budgeted by their encoded length. Invisible/spoofing characters are
+// pre-escaped so core sanitization cannot expand the preview past the cap
+// (which would fail the approval closed instead of showing the payload).
+const PREVIEW_HEAD_ENCODED_MAX = 560;
+const PREVIEW_TAIL_ENCODED_MAX = 140;
+
+function encodePreviewText(text: string): string {
+  return JSON.stringify(text).replace(
+    /[\p{Cf}\p{Zl}\p{Zp}\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\u115F\u1160\u3164\uFFA0]/gu,
+    (char) => `\\u{${char.codePointAt(0)?.toString(16).toUpperCase() ?? "FFFD"}}`,
+  );
+}
+
+/** Longest prefix of `text` whose encoded preview fits `encodedMax`. */
+function previewPrefix(text: string, encodedMax: number): string {
+  let end = Math.min(text.length, encodedMax);
+  while (end > 0 && encodePreviewText(text.slice(0, end)).length > encodedMax) {
+    end -= Math.max(1, Math.floor(end / 8));
+  }
+  // Avoid splitting a surrogate pair at the cut.
+  if (end > 0 && end < text.length) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
+/** Longest suffix of `text` whose encoded preview fits `encodedMax`. */
+function previewSuffix(text: string, encodedMax: number): string {
+  let start = Math.max(0, text.length - encodedMax);
+  while (start < text.length && encodePreviewText(text.slice(start)).length > encodedMax) {
+    start += Math.max(1, Math.floor((text.length - start) / 8));
+  }
+  if (start > 0 && start < text.length) {
+    const code = text.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      start += 1;
+    }
+  }
+  return text.slice(start);
+}
+
 function readDurationMs(
   params: Record<string, unknown>,
   fallbackMs: number,
@@ -85,24 +131,35 @@ function describeAction(command: string, params: unknown): string {
       const text = typeof record.text === "string" ? record.text : "";
       if (text === "") {
         action = "Clear the focused text field";
+      } else if (text.length <= 600 && encodePreviewText(text).length <= 720) {
+        action = `Type text (${text.length} characters): ${encodePreviewText(text)}`;
       } else {
-        if (text.length > 600) {
-          // Show enough to verify the payload: head, total length, and tail.
-          // The middle is the only part not shown, and that is stated.
-          action =
-            `Type text (${text.length} characters; first 500 shown, ` +
-            `middle ${text.length - 600} characters not shown, last 100 shown): ` +
-            `${JSON.stringify(text.slice(0, 500))} … ${JSON.stringify(text.slice(-100))}`;
-        } else {
-          action = `Type text (${text.length} characters): ${JSON.stringify(text)}`;
-        }
+        // Show enough to verify the payload: head, total length, and tail.
+        // The middle is the only part not shown, and that is stated with
+        // exact counts. Segments are budgeted by encoded length so the
+        // whole description fits the core approval cap untruncated.
+        const head = previewPrefix(text.slice(0, 500), PREVIEW_HEAD_ENCODED_MAX);
+        const tail = previewSuffix(text.slice(-100), PREVIEW_TAIL_ENCODED_MAX);
+        const middle = text.length - head.length - tail.length;
+        action =
+          `Type text (${text.length} characters; first ${head.length} shown, ` +
+          `middle ${middle} characters not shown, last ${tail.length} shown): ` +
+          `${encodePreviewText(head)} … ${encodePreviewText(tail)}`;
       }
       break;
     }
     case "mobile.ui.clickText": {
       const text = typeof record.text === "string" ? record.text : "";
+      // A control label longer than the preview budget is shown head+tail
+      // with exact counts rather than silently truncated by core.
+      const label =
+        encodePreviewText(text).length <= 720
+          ? encodePreviewText(text)
+          : `${encodePreviewText(previewPrefix(text, PREVIEW_HEAD_ENCODED_MAX))} … ` +
+            `${encodePreviewText(previewSuffix(text, PREVIEW_TAIL_ENCODED_MAX))} ` +
+            `(${text.length} characters total)`;
       action =
-        `Click the visible, enabled control exactly labeled ${JSON.stringify(text)} ` +
+        `Click the visible, enabled control exactly labeled ${label} ` +
         `(exact text/content-description match only)`;
       break;
     }
@@ -127,6 +184,45 @@ function describeAction(command: string, params: unknown): string {
   return command === "mobile.ui.home"
     ? `${action} (foreground app is not checked for Home)`
     : `${action} (only if ${expected} is in front)`;
+}
+
+/**
+ * Short approval title (core caps titles at 80 chars). Carries no payload:
+ * the full action preview, expectedPackage, and node info are in the
+ * description, which core bounds generously enough to show untruncated.
+ */
+function summarizeTitle(command: string, params: unknown): string {
+  const record = isRecord(params) ? params : {};
+  switch (command as ActionCommand) {
+    case "mobile.ui.tap":
+      return (
+        `Screen control: tap at (${readCoordinate(record, "x")}, ` +
+        `${readCoordinate(record, "y")})`
+      );
+    case "mobile.ui.longPress":
+      return (
+        `Screen control: long-press at (${readCoordinate(record, "x")}, ` +
+        `${readCoordinate(record, "y")}) for ${readDurationMs(record, 600, 100)} ms`
+      );
+    case "mobile.ui.swipe":
+      return `Screen control: swipe over ${readDurationMs(record, 300, 50)} ms`;
+    case "mobile.ui.setText": {
+      const text = typeof record.text === "string" ? record.text : "";
+      return text === ""
+        ? "Screen control: clear the focused text field"
+        : `Screen control: type text (${text.length} characters)`;
+    }
+    case "mobile.ui.clickText":
+      return "Screen control: click a labeled control";
+    case "mobile.ui.back":
+      return "Screen control: press system Back";
+    case "mobile.ui.home":
+      return "Screen control: press system Home";
+    default:
+      return command === "mobile.screen.capture"
+        ? "Screen control: capture a screenshot"
+        : `Screen control: ${command}`;
+  }
 }
 
 const EXPECTED_PACKAGE_COMMANDS = new Set([
@@ -162,7 +258,7 @@ async function handleScreenAction(ctx: OpenClawPluginNodeInvokePolicyContext) {
     };
   }
   const approval = await ctx.approvals.request({
-    title: `Screen control: ${action}`,
+    title: summarizeTitle(ctx.command, ctx.params),
     description:
       `Allow this screen action on ${subject}?\n${action}\nNode ID: ${ctx.nodeId}\n\n` +
       "This approval covers only this one action.",

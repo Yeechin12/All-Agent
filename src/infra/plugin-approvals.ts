@@ -80,7 +80,11 @@ export type PluginApprovalResolved = {
 export const DEFAULT_PLUGIN_APPROVAL_TIMEOUT_MS = 120_000;
 export const MAX_PLUGIN_APPROVAL_TIMEOUT_MS = 600_000;
 export const PLUGIN_APPROVAL_TITLE_MAX_LENGTH = 80;
-export const PLUGIN_APPROVAL_DESCRIPTION_MAX_LENGTH = 512;
+// Sized for internally minted node-invoke prompts that must show the full
+// action payload preview (e.g. screen-control setText head/tail) without
+// truncation. External plugin-approval RPC ingress keeps its own tighter
+// 512-char schema cap; this bound governs presentation/persistence only.
+export const PLUGIN_APPROVAL_DESCRIPTION_MAX_LENGTH = 1600;
 const PLUGIN_APPROVAL_DETAIL_MAX_LENGTH = 16_384;
 const PLUGIN_APPROVAL_DETAIL_TRUNCATION_SUFFIX = "…[truncated]";
 

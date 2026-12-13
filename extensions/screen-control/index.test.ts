@@ -66,7 +66,10 @@ it("requires per-action approval before capture reaches the node", async () => {
   } as never);
   expect(result).toEqual({ ok: true });
   expect(request).toHaveBeenCalledTimes(1);
-  expect(request.mock.calls[0]?.[0]?.title).toContain("Capture a screenshot");
+  expect(request.mock.calls[0]?.[0]?.title).toBe("Screen control: capture a screenshot");
+  expect(request.mock.calls[0]?.[0]?.description).toContain(
+    "Capture a screenshot of the current screen",
+  );
   expect(invokeNode).toHaveBeenCalledTimes(1);
 });
 
@@ -115,7 +118,10 @@ it("requires per-action approval before touch actions reach the node", async () 
     toolName: "mobile.ui.tap",
     allowedDecisions: ["allow-once", "deny"],
   });
-  expect(request.mock.calls[0]?.[0]?.title).toContain("Tap at (120, 340)");
+  expect(request.mock.calls[0]?.[0]?.title).toBe("Screen control: tap at (120, 340)");
+  expect(request.mock.calls[0]?.[0]?.description).toContain(
+    "Tap at (120, 340) (only if com.example.app is in front)",
+  );
   expect(invokeNode).toHaveBeenCalledTimes(1);
 });
 
@@ -169,10 +175,11 @@ it("describes clickText and expectedPackage in the approval prompt", async () =>
     approvals: { request },
     invokeNode,
   } as never);
-  expect(request.mock.calls[0]?.[0]?.title).toContain(
+  expect(request.mock.calls[0]?.[0]?.title).toBe("Screen control: click a labeled control");
+  expect(request.mock.calls[0]?.[0]?.description).toContain(
     'Click the visible, enabled control exactly labeled "发送"',
   );
-  expect(request.mock.calls[0]?.[0]?.title).toContain("com.tencent.mm");
+  expect(request.mock.calls[0]?.[0]?.description).toContain("com.tencent.mm");
   expect(invokeNode).toHaveBeenCalledTimes(1);
 });
 
@@ -213,9 +220,9 @@ it("exempts back/home from expectedPackage and does not claim a Home package che
     } as never);
     expect(result).toEqual({ ok: true });
   }
-  expect(request.mock.calls[0]?.[0]?.title).toContain("only if com.example.app is in front");
-  expect(request.mock.calls[1]?.[0]?.title).toContain("foreground app is not checked");
-  expect(request.mock.calls[1]?.[0]?.title).not.toContain("only if");
+  expect(request.mock.calls[0]?.[0]?.description).toContain("only if com.example.app is in front");
+  expect(request.mock.calls[1]?.[0]?.description).toContain("foreground app is not checked");
+  expect(request.mock.calls[1]?.[0]?.description).not.toContain("only if");
 });
 
 it("shows duration and full setText payload in the approval prompt", async () => {
@@ -229,6 +236,7 @@ it("shows duration and full setText payload in the approval prompt", async () =>
     invokeNode,
   } as never);
   expect(request.mock.calls[0]?.[0]?.title).toContain("for 5000 ms");
+  expect(request.mock.calls[0]?.[0]?.description).toContain("for 5000 ms");
 
   const text = `${"a".repeat(500)}${"b".repeat(400)}${"c".repeat(100)}`;
   await actionPolicy()?.handle({
@@ -257,4 +265,38 @@ it("shows duration and full setText payload in the approval prompt", async () =>
   expect(mediumDescription).toContain("550 characters");
   expect(mediumDescription).toContain(medium);
   expect(mediumDescription).not.toContain("not shown");
+});
+
+it("keeps the title short and the full setText preview inside core approval caps", async () => {
+  const invokeNode = vi.fn().mockResolvedValue({ ok: true });
+  const request = vi.fn().mockResolvedValue({ decision: "allow-once" });
+  // Core caps: title 80, description 1600. The preview must fit untruncated
+  // or the operator approves blind.
+  const cases = [
+    `${"a".repeat(500)}${"b".repeat(400)}${"c".repeat(100)}`,
+    "d".repeat(550),
+    // Escape-heavy payload: quotes, backslashes, bidi controls, emoji.
+    `${'"\\\u202E'.repeat(200)}${"🛡️".repeat(100)}`,
+  ];
+  for (const text of cases) {
+    await actionPolicy()?.handle({
+      command: "mobile.ui.setText",
+      params: { text, expectedPackage: "com.example.app" },
+      nodeId: "phone-1",
+      approvals: { request },
+      invokeNode,
+    } as never);
+  }
+  expect(request).toHaveBeenCalledTimes(cases.length);
+  for (const [input] of request.mock.calls) {
+    expect(input.title.length).toBeLessThanOrEqual(80);
+    expect(input.title).not.toContain("aaaa");
+    expect(input.description.length).toBeLessThanOrEqual(1600);
+    expect(input.description).toContain("only if com.example.app is in front");
+    expect(input.description).toContain("Node ID: phone-1");
+  }
+  const longDescription = request.mock.calls[0]?.[0]?.description ?? "";
+  expect(longDescription).toContain("first 500 shown");
+  expect(longDescription).toContain("a".repeat(500));
+  expect(longDescription).toContain("c".repeat(100));
 });
